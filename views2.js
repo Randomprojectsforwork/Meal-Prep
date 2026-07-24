@@ -36,13 +36,17 @@ function renderReview(root, encodedData, shortId) {
   if (!payload) { root.innerHTML = `<div class="bg-red-50 border border-red-200 p-4 rounded-md"><p>Could not decode share link.</p></div>`; return; }
 
   if (!state.finalPlan || state.finalPlan.encoded !== encodedData) {
+    const planCats = (Array.isArray(payload.activeCategories) && payload.activeCategories.length)
+      ? payload.activeCategories.filter(c => CATEGORIES.includes(c))
+      : CATEGORIES.filter(c => (payload.picks[c] || []).length > 0);
     const fp = { encoded: encodedData, from: payload.from, profiles: payload.profiles, prompt: payload.prompt,
-                 picks: payload.picks, pantryStaples: payload.pantryStaples || state.pantryStaples,
+                 picks: payload.picks, activeCategories: planCats, pantryStaples: payload.pantryStaples || state.pantryStaples,
                  weeklyExtrasA: payload.weeklyExtrasA || [], weeklyExtrasB: [], selections: {} };
-    ['breakfast','lunch','dinner','snack'].forEach(cat => {
+    CATEGORIES.forEach(cat => {
       (payload.picks[cat] || []).forEach(m => {
-        fp.selections[m.id] = { selected: false, servingsA: null, servingsB: null, servingsManual: false,
-                                 addonForB: !!m.carbAddon, addonForA: false };
+        fp.selections[m.id] = (cat === 'dessert')
+          ? { selected: false, batches: 1 }
+          : { selected: false, servingsA: null, servingsB: null, servingsManual: false };
       });
     });
     state.finalPlan = fp;
@@ -50,7 +54,10 @@ function renderReview(root, encodedData, shortId) {
   }
   const fp = state.finalPlan;
   const autoServings = autoServingsForFinalPlan(fp);
-  const order = [['breakfast','Breakfast','☕'],['lunch','Lunch','🥙'],['dinner','Dinner','🍽️'],['snack','Snacks','🍎']];
+  const planCats = (Array.isArray(fp.activeCategories) && fp.activeCategories.length)
+    ? fp.activeCategories.filter(c => CATEGORIES.includes(c))
+    : CATEGORIES.filter(c => (payload.picks[c] || []).length > 0);
+  const order = CATEGORY_META.filter(([k]) => planCats.includes(k));
 
   root.innerHTML = `<div class="space-y-5">
     <header><h2 class="text-2xl font-semibold">Finalize the plan</h2>
@@ -72,7 +79,8 @@ function renderReview(root, encodedData, shortId) {
     el.onchange = () => {
       const id = el.getAttribute('data-sel'), field = el.getAttribute('data-field');
       const sel = fp.selections[id]; if (!sel) return;
-      if (field === 'selected' || field === 'addonForA' || field === 'addonForB') sel[field] = el.checked;
+      if (field === 'selected') sel.selected = el.checked;
+      else if (field === 'batches') sel.batches = Math.max(1, Number(el.value)||1);
       else if (field === 'servingsA' || field === 'servingsB') { sel[field] = Math.max(0, Number(el.value)||0); sel.servingsManual = true; }
       saveState();
       if (field === 'selected') renderReview(root, encodedData);
@@ -83,7 +91,7 @@ function renderReview(root, encodedData, shortId) {
 }
 function autoServingsForFinalPlan(fp) {
   const result = { a: new Map(), b: new Map() };
-  ['breakfast','lunch','dinner','snack'].forEach(cat => {
+  MEAL_CATEGORIES.forEach(cat => {
     const sel = (fp.picks[cat] || []).filter(m => fp.selections[m.id]?.selected);
     computeAutoServings(fp.profiles.a, cat, sel).forEach((v,k) => result.a.set(k,v));
     computeAutoServings(fp.profiles.b, cat, sel).forEach((v,k) => result.b.set(k,v));
@@ -101,18 +109,18 @@ function reviewMealCard(m, category, sel, profiles, autoServings) {
   if (!sel) return '';
   const macros = m.macrosPerServing || {};
   const nameA = profiles?.a?.name || 'Person A', nameB = profiles?.b?.name || 'Person B';
+  const isDessert = category === 'dessert';
   const aServ = sel.selected ? (sel.servingsManual && sel.servingsA !== null ? sel.servingsA : (autoServings.a.get(m.id) ?? 0)) : 0;
   const bServ = sel.selected ? (sel.servingsManual && sel.servingsB !== null ? sel.servingsB : (autoServings.b.get(m.id) ?? 0)) : 0;
-  return `<article class="rounded-lg border border-stone-200 bg-white p-4 ${sel.selected ? '' : 'opacity-70'}">
-    <div class="flex items-start gap-3">
-      <input type="checkbox" data-sel="${m.id}" data-field="selected" ${sel.selected?'checked':''} class="w-5 h-5 mt-1 accent-emerald-600">
-      <div class="flex-1">
-        <div class="flex items-baseline justify-between gap-3">
-          <h4 class="font-semibold">${escapeHtml(m.name)}</h4>
-          <span class="text-xs text-stone-500">${macros.kcal||'?'} kcal · ${macros.protein||'?'}g P · ${macros.carbs||'?'}g C · ${macros.fat||'?'}g F per serving</span>
-        </div>
-        <p class="text-sm text-stone-600">${escapeHtml(m.description || '')}</p>
-        ${sel.selected ? `<div class="mt-3 text-sm bg-emerald-50 border border-emerald-200 rounded p-2">
+  const diet = DIET_META[m.diet];
+  const dietPill = diet ? `<span class="pill ${diet.cls} ml-2">${diet.label}</span>` : '';
+  const servingsBlock = isDessert
+    ? (sel.selected ? `<div class="mt-3 text-sm bg-emerald-50 border border-emerald-200 rounded p-2 flex items-center gap-2 flex-wrap">
+          <span class="font-medium">Make</span>
+          <input type="number" min="1" data-sel="${m.id}" data-field="batches" value="${sel.batches||1}" class="w-20 px-2 py-1 border border-stone-300 rounded">
+          <span>batch${(sel.batches||1)===1?'':'es'} for the week (each makes ${m.servings||'?'} servings, shared).</span>
+        </div>` : '')
+    : (sel.selected ? `<div class="mt-3 text-sm bg-emerald-50 border border-emerald-200 rounded p-2">
           <div class="flex items-center justify-between gap-2 flex-wrap">
             <div><span class="font-medium">${escapeHtml(nameA)}:</span> ${aServ} servings · <span class="font-medium">${escapeHtml(nameB)}:</span> ${bServ} servings <span class="text-stone-500">(${sel.servingsManual?'manual':'auto'})</span></div>
             <button data-override-id="${m.id}" class="text-xs text-emerald-700 underline">${sel.servingsManual?'reset to auto':'override'}</button>
@@ -120,14 +128,17 @@ function reviewMealCard(m, category, sel, profiles, autoServings) {
           <div class="mt-2 grid grid-cols-2 gap-2 ${sel.servingsManual?'':'hidden'}">
             <label class="text-xs">Servings for ${escapeHtml(nameA)}<br><input type="number" min="0" data-sel="${m.id}" data-field="servingsA" value="${aServ}" class="w-20 mt-1 px-2 py-1 border border-stone-300 rounded"></label>
             <label class="text-xs">Servings for ${escapeHtml(nameB)}<br><input type="number" min="0" data-sel="${m.id}" data-field="servingsB" value="${bServ}" class="w-20 mt-1 px-2 py-1 border border-stone-300 rounded"></label>
-          </div></div>` : ''}
-        ${m.carbAddon ? `<div class="mt-3 text-sm bg-amber-50 border border-amber-200 p-2 rounded">
-          <div class="font-medium">Optional carb add-on per serving:</div>
-          <div class="text-stone-700">${escapeHtml(m.carbAddon.amount)} ${escapeHtml(m.carbAddon.unit)} ${escapeHtml(m.carbAddon.item)} (+${m.carbAddon.macros?.kcal||0} kcal, +${m.carbAddon.macros?.carbs||0}g C)</div>
-          <div class="mt-2 flex gap-4">
-            <label class="flex items-center gap-1"><input type="checkbox" data-sel="${m.id}" data-field="addonForA" ${sel.addonForA?'checked':''} class="accent-emerald-600"> Add for ${escapeHtml(nameA)}</label>
-            <label class="flex items-center gap-1"><input type="checkbox" data-sel="${m.id}" data-field="addonForB" ${sel.addonForB?'checked':''} class="accent-emerald-600"> Add for ${escapeHtml(nameB)}</label>
-          </div></div>` : ''}
+          </div></div>` : '');
+  return `<article class="rounded-lg border border-stone-200 bg-white p-4 ${sel.selected ? '' : 'opacity-70'}">
+    <div class="flex items-start gap-3">
+      <input type="checkbox" data-sel="${m.id}" data-field="selected" ${sel.selected?'checked':''} class="w-5 h-5 mt-1 accent-emerald-600">
+      <div class="flex-1">
+        <div class="flex items-baseline justify-between gap-3">
+          <h4 class="font-semibold">${escapeHtml(m.name)}${dietPill}</h4>
+          <span class="text-xs text-stone-500">${macros.kcal||'?'} kcal · ${macros.protein||'?'}g P · ${macros.carbs||'?'}g C · ${macros.fat||'?'}g F per serving</span>
+        </div>
+        <p class="text-sm text-stone-600">${escapeHtml(m.description || '')}</p>
+        ${servingsBlock}
         <details class="mt-3"><summary class="text-sm text-emerald-700 font-medium">View recipe</summary>
           <div class="mt-2 text-sm">
             <div class="font-medium">Ingredients (batch of ${m.servings||'?'}):</div>
@@ -172,14 +183,17 @@ function attachExtrasHandlersForB() {
 function buildFinalPlanPayload() {
   const fp = state.finalPlan; if (!fp) return null;
   return { v: 2, kind: 'finalPlan', from: state.profiles.a.name, profiles: fp.profiles, prompt: fp.prompt,
-           picks: fp.picks, selections: fp.selections, weeklyExtrasA: fp.weeklyExtrasA,
+           picks: fp.picks, activeCategories: fp.activeCategories, selections: fp.selections, weeklyExtrasA: fp.weeklyExtrasA,
            weeklyExtrasB: fp.weeklyExtrasB, pantryStaples: fp.pantryStaples,
            scaledRecipes: state.scaledRecipes || {},
            consolidatedShopping: state.consolidatedShopping || {} };
 }
 function applyIncomingFinalPlan(payload, encoded) {
+  const planCats = (Array.isArray(payload.activeCategories) && payload.activeCategories.length)
+    ? payload.activeCategories.filter(c => CATEGORIES.includes(c))
+    : CATEGORIES.filter(c => (payload.picks?.[c] || []).length > 0);
   state.finalPlan = { encoded, from: payload.from, profiles: payload.profiles, prompt: payload.prompt,
-                      picks: payload.picks, selections: payload.selections || {},
+                      picks: payload.picks, activeCategories: planCats, selections: payload.selections || {},
                       weeklyExtrasA: payload.weeklyExtrasA || [], weeklyExtrasB: payload.weeklyExtrasB || [],
                       pantryStaples: payload.pantryStaples || state.pantryStaples };
   if (payload.scaledRecipes && typeof payload.scaledRecipes === 'object') state.scaledRecipes = payload.scaledRecipes;
@@ -284,9 +298,13 @@ function renderShopping(root, encodedD, shortP) {
       <div class="font-semibold mb-2">Plan summary</div>
       <ul class="list-disc list-inside text-stone-700">
         ${selectedMeals.map(m => {
-          const aS = getEffectiveServings(fp, auto, m.id, 'a'), bS = getEffectiveServings(fp, auto, m.id, 'b');
           const sel = fp.selections[m.id];
-          return `<li><strong>${escapeHtml(m.name)}</strong> — ${aS}× ${escapeHtml(nameA)}, ${bS}× ${escapeHtml(nameB)}${sel.addonForA||sel.addonForB ? ' (with add-on)' : ''}</li>`;
+          if (m.category === 'dessert') {
+            const b = Math.max(1, sel.batches || 1);
+            return `<li><strong>${escapeHtml(m.name)}</strong> — ${b} batch${b===1?'':'es'} (dessert, shared)</li>`;
+          }
+          const aS = getEffectiveServings(fp, auto, m.id, 'a'), bS = getEffectiveServings(fp, auto, m.id, 'b');
+          return `<li><strong>${escapeHtml(m.name)}</strong> — ${aS}× ${escapeHtml(nameA)}, ${bS}× ${escapeHtml(nameB)}</li>`;
         }).join('')}
       </ul>
       <div class="mt-3 grid grid-cols-2 gap-2 text-stone-600">
@@ -391,28 +409,24 @@ function aggregateShoppingList(fp, autoServings) {
     if (existing) { existing.amount += amount; if (source && existing.source && !existing.source.includes(source)) existing.source = existing.source + ',' + source; }
     else groups[aisle].push({ item, unit, amount, source: source || 'meals' });
   };
-  const allMeals = [].concat(fp.picks.breakfast||[]).concat(fp.picks.lunch||[]).concat(fp.picks.dinner||[]).concat(fp.picks.snack||[]);
+  const allMeals = CATEGORIES.reduce((acc, c) => acc.concat(fp.picks[c] || []), []);
   allMeals.forEach(m => {
     const sel = fp.selections[m.id]; if (!sel || !sel.selected) return;
+    if (m.category === 'dessert') {
+      // Dessert: whole batches for the week, shared. Not part of per-person macro totals.
+      selectedMeals.push(m);
+      const scale = Math.max(1, sel.batches || 1);
+      (m.ingredients || []).forEach(i => { addIng(i.item, (Number(i.amount)||0) * scale, i.unit, i.aisle, 'dessert'); });
+      return;
+    }
     selectedMeals.push(m);
     const aServ = getEffectiveServings(fp, autoServings, m.id, 'a');
     const bServ = getEffectiveServings(fp, autoServings, m.id, 'b');
     const servingsTotal = aServ + bServ; if (servingsTotal === 0) return;
     const scale = servingsTotal / Math.max(1, m.servings || 1);
     (m.ingredients || []).forEach(i => { addIng(i.item, (Number(i.amount)||0) * scale, i.unit, i.aisle, 'meals'); });
-    if (m.carbAddon) {
-      const addonServings = (sel.addonForA ? aServ : 0) + (sel.addonForB ? bServ : 0);
-      if (addonServings > 0) { const a = m.carbAddon; addIng(a.item, (Number(a.amount)||0) * addonServings, a.unit, 'pantry', 'add-on'); }
-    }
     const macros = m.macrosPerServing || {};
     ['kcal','protein','carbs','fat'].forEach(k => { totalMacros.a[k] += (macros[k]||0) * aServ; totalMacros.b[k] += (macros[k]||0) * bServ; });
-    if (m.carbAddon && m.carbAddon.macros) {
-      const am = m.carbAddon.macros;
-      ['kcal','protein','carbs','fat'].forEach(k => {
-        if (sel.addonForA) totalMacros.a[k] += (am[k]||0) * aServ;
-        if (sel.addonForB) totalMacros.b[k] += (am[k]||0) * bServ;
-      });
-    }
   });
   (fp.pantryStaples || []).forEach(s => { if (s.enabled) addIng(s.item, Number(s.amount)||0, s.unit, s.aisle, 'pantry'); });
   (fp.weeklyExtrasA || []).forEach(x => addIng(x.item, Number(x.amount)||0, x.unit, x.aisle, 'A'));
@@ -435,14 +449,14 @@ function buildInstacartText(orderedGroups) {
 function findMealForRecipes(mealId) {
   const fp = state.finalPlan;
   if (fp) {
-    for (const cat of ['breakfast','lunch','dinner','snack']) {
+    for (const cat of CATEGORIES) {
       const list = fp.picks[cat] || [];
       const idx = list.findIndex(m => m.id === mealId);
       if (idx >= 0) return { meal: list[idx], save: url => { list[idx].recipeUrl = url; saveState(); } };
     }
   }
   const gen = state.lastGeneration?.meals || {};
-  for (const cat of ['breakfast','lunch','dinner','snack']) {
+  for (const cat of CATEGORIES) {
     const list = gen[cat] || [];
     const idx = list.findIndex(m => m.id === mealId);
     if (idx >= 0) return { meal: list[idx], save: url => { list[idx].recipeUrl = url; saveState(); } };
@@ -455,7 +469,7 @@ function recipesViewMeals() {
   const fp = state.finalPlan;
   if (fp) {
     const out = [];
-    ['breakfast','lunch','dinner','snack'].forEach(cat => {
+    CATEGORIES.forEach(cat => {
       (fp.picks[cat] || []).forEach(m => { const sel = fp.selections[m.id]; if (sel && sel.selected) out.push({ meal: m, category: cat }); });
     });
     if (out.length > 0) return { meals: out, label: "meals you're cooking this week" };
@@ -463,14 +477,14 @@ function recipesViewMeals() {
   const gen = state.lastGeneration?.meals;
   if (gen && state.picks) {
     const out = [];
-    ['breakfast','lunch','dinner','snack'].forEach(cat => {
+    CATEGORIES.forEach(cat => {
       (state.picks[cat] || []).forEach(id => { const m = (gen[cat] || []).find(x => x.id === id); if (m) out.push({ meal: m, category: cat }); });
     });
     if (out.length > 0) return { meals: out, label: 'your top picks' };
   }
   if (gen) {
     const out = [];
-    ['breakfast','lunch','dinner','snack'].forEach(cat => { (gen[cat] || []).forEach(m => out.push({ meal: m, category: cat })); });
+    CATEGORIES.forEach(cat => { (gen[cat] || []).forEach(m => out.push({ meal: m, category: cat })); });
     if (out.length > 0) return { meals: out, label: 'all generated meals this week' };
   }
   return { meals: [], label: '' };
@@ -505,10 +519,16 @@ function renderRecipes(root, encodedD, shortP) {
   let canScale = false;
   if (fp) {
     const autoSrv = autoServingsForFinalPlan(fp);
-    meals.forEach(({ meal }) => {
-      const a = getEffectiveServings(fp, autoSrv, meal.id, 'a');
-      const b = getEffectiveServings(fp, autoSrv, meal.id, 'b');
-      targetServings[meal.id] = a + b;
+    meals.forEach(({ meal, category }) => {
+      if (category === 'dessert') {
+        const sel = fp.selections[meal.id];
+        const batches = Math.max(1, sel?.batches || 1);
+        targetServings[meal.id] = batches * Math.max(1, meal.servings || 1);
+      } else {
+        const a = getEffectiveServings(fp, autoSrv, meal.id, 'a');
+        const b = getEffectiveServings(fp, autoSrv, meal.id, 'b');
+        targetServings[meal.id] = a + b;
+      }
     });
     canScale = true;
   }
@@ -525,7 +545,7 @@ function renderRecipes(root, encodedD, shortP) {
     return cached && cached.targetServings === t;
   }).length : 0;
 
-  const catLabels = { breakfast:'☕ Breakfast', lunch:'🥙 Lunch', dinner:'🍽️ Dinner', snack:'🍎 Snacks' };
+  const catLabels = CAT_LABELS;
 
   const scaleBannerHtml = (() => {
     if (!canScale) return `<div class="bg-stone-50 border border-stone-200 p-3 rounded text-sm text-stone-600 no-print">
@@ -567,7 +587,7 @@ function renderRecipes(root, encodedD, shortP) {
       </div>
       <div id="short-rec-result" class="mt-3"></div>
     </section>
-    ${['breakfast','lunch','dinner','snack'].map(cat => {
+    ${CATEGORIES.map(cat => {
       const items = meals.filter(x => x.category === cat);
       if (items.length === 0) return '';
       return `<section><h3 class="text-lg font-semibold mb-3 mt-2 border-b border-stone-200 pb-1">${catLabels[cat]}</h3>
@@ -680,7 +700,7 @@ function recipeCard(m, targetServings) {
     <h5 class="font-semibold text-sm text-stone-800 mb-1">Instructions</h5>
     <div class="text-sm text-stone-700 recipe-body">${escapeHtml(instr || '')}</div>
     ${notes ? `<div class="mt-3 text-xs text-stone-600 italic"><strong>Prep tip:</strong> ${escapeHtml(notes)}</div>` : ''}`;
-  const addonNote = m.carbAddon ? `+ optional add-on per serving: ${escapeHtml(m.carbAddon.amount)} ${escapeHtml(m.carbAddon.unit)} ${escapeHtml(m.carbAddon.item)}` : '';
+  const addonNote = '';
   const scaledHtml = hasFreshScaled ? `<div data-recipe-scaled="${m.id}" class="mt-4 grid grid-cols-1 md:grid-cols-3 gap-4">
     <div class="md:col-span-1 bg-emerald-50 p-3 rounded">
       ${ingredientsBlock(`✨ scaled to ${scaled.targetServings} servings (this week)`, scaled.ingredients, addonNote)}
@@ -729,10 +749,9 @@ function renderFavorites(root) {
       ${favs.length ? `<button id="clear-favs" class="text-sm px-3 py-1.5 text-red-700 hover:bg-red-50 rounded">Clear all</button>` : ''}
     </header>
     ${favs.length === 0 ? `<div class="bg-white p-6 rounded-lg border border-stone-200 text-stone-600 text-sm">No favorites yet. Click the ★ on any meal card to save it.</div>` : ''}
-    ${['breakfast','lunch','dinner','snack'].map(cat => {
+    ${CATEGORIES.map(cat => {
       const items = favs.filter(f => f.category === cat); if (items.length === 0) return '';
-      const labels = { breakfast:'☕ Breakfast', lunch:'🥙 Lunch', dinner:'🍽️ Dinner', snack:'🍎 Snacks' };
-      return `<section><h3 class="text-lg font-semibold mb-3">${labels[cat]}</h3>
+      return `<section><h3 class="text-lg font-semibold mb-3">${CAT_LABELS[cat]}</h3>
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">${items.map(m => mealCard(m, cat, false)).join('')}</div></section>`;
     }).join('')}
   </div>`;

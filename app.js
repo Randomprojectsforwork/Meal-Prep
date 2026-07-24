@@ -16,24 +16,52 @@ const KCAL_SHARES = { breakfast: 0.25, lunch: 0.30, dinner: 0.30, snack: 0.15 };
 const PREP_DAYS = 5;
 const AISLES = ['produce','meat','seafood','dairy','eggs','bakery','pantry','spices','frozen','condiments','other'];
 
+/* All meal categories. 'dessert' is special: it is portioned as whole batches
+ * for the week rather than auto-scaled to each person's daily kcal target. */
+const CATEGORIES = ['breakfast','lunch','dinner','snack','dessert'];
+const MEAL_CATEGORIES = ['breakfast','lunch','dinner','snack']; // per-person kcal serving math
+const CATEGORY_META = [
+  ['breakfast','Breakfast','☕'],
+  ['lunch','Lunch','🥙'],
+  ['dinner','Dinner','🍽️'],
+  ['snack','Snacks','🍎'],
+  ['dessert','Dessert','🍰'],
+];
+const CAT_LABELS = { breakfast:'☕ Breakfast', lunch:'🥙 Lunch', dinner:'🍽️ Dinner', snack:'🍎 Snacks', dessert:'🍰 Dessert' };
+const DIET_META = {
+  vegetarian:  { label: 'Vegetarian',  cls: 'bg-lime-100 text-lime-800' },
+  flexitarian: { label: 'Flexitarian', cls: 'bg-sky-100 text-sky-800' },
+  meat:        { label: 'Meat/Fish',   cls: 'bg-orange-100 text-orange-800' },
+};
+const RECENT_MEALS_CAP = 60;
+const OPTIONS_PER_CATEGORY = 7; // how many options Claude returns per category at Generate
+/** Active categories for this week, sanitized against CATEGORIES. */
+function activeCats() {
+  const a = Array.isArray(state.activeCategories) ? state.activeCategories.filter(c => CATEGORIES.includes(c)) : [];
+  return a.length ? a : ['breakfast','lunch','dinner','snack'];
+}
+
 const defaultState = () => ({
   apiKey: '', model: 'claude-sonnet-4-5',
   profiles: {
     a: { name: 'Person A', weightLbs: 220, gender: 'male',
          activity: 'Daily exercise 45 min + 10k steps', goal: 'Lose 1 lb/week',
-         kcalTarget: 2400, proteinTarget: 330, carbRangeLow: 100, carbRangeHigh: 150,
-         notes: 'Low-carb-friendly. Emphasize healthy fats. Higher protein.' },
+         kcalTarget: 2400, proteinTarget: 330, carbRangeLow: 150, carbRangeHigh: 250,
+         notes: 'Emphasize whole foods and lean protein. Higher protein.' },
     b: { name: 'Person B', weightLbs: 150, gender: 'female',
          activity: 'Runs 2-3x/wk + lifts 1-2x/wk + 10k steps', goal: 'Lose weight gradually',
          kcalTarget: 1700, proteinTarget: 130, carbRangeLow: 150, carbRangeHigh: 220,
-         notes: 'Struggles on low-carb. Prefer meals with optional add-on carbs.' },
+         notes: 'Prefers balanced meals; smaller portions than Person A.' },
   },
   styleNotes: '',
   favorites: [],
   pantryStaples: DEFAULT_PANTRY.map(x => ({ ...x })),
   weeklyExtrasA: [],
   lastGeneration: null,
-  picks: { breakfast: [], lunch: [], dinner: [], snack: [] },
+  picks: { breakfast: [], lunch: [], dinner: [], snack: [], dessert: [] },
+  activeCategories: ['breakfast','lunch','dinner','snack'],
+  recentMeals: [],          // rolling list of recently suggested meal names (anti-repetition)
+  importedMeals: [],        // user-pasted recipes: [{ meal, category }] (persist across regeneration)
   includeFavoritesInGen: false,
   finalPlan: null,
   checkedItems: {},
@@ -46,7 +74,15 @@ function loadState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return defaultState();
-    return { ...defaultState(), ...JSON.parse(raw) };
+    const merged = { ...defaultState(), ...JSON.parse(raw) };
+    // Ensure picks has an array for every category (older saves predate 'dessert').
+    merged.picks = merged.picks || {};
+    CATEGORIES.forEach(c => { if (!Array.isArray(merged.picks[c])) merged.picks[c] = []; });
+    if (!Array.isArray(merged.recentMeals)) merged.recentMeals = [];
+    if (!Array.isArray(merged.importedMeals)) merged.importedMeals = [];
+    if (!Array.isArray(merged.activeCategories) || merged.activeCategories.length === 0)
+      merged.activeCategories = ['breakfast','lunch','dinner','snack'];
+    return merged;
   } catch (e) { return defaultState(); }
 }
 function saveState() { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
@@ -201,10 +237,22 @@ function readProfile(k) {
 function renderGenerate(root) {
   const lastPrompt = state.lastGeneration?.prompt || '';
   const favCount = state.favorites.length;
+  const active = activeCats();
+  const recentCount = (state.recentMeals || []).length;
+  const catToggles = CATEGORY_META.map(([id,label,emoji]) => {
+    const on = active.includes(id);
+    return `<label class="flex items-center gap-2 px-3 py-1.5 rounded-full border cursor-pointer text-sm ${on ? 'bg-emerald-50 border-emerald-300 text-emerald-900' : 'bg-white border-stone-300 text-stone-600'}">
+      <input type="checkbox" class="cat-toggle accent-emerald-600" data-cat="${id}" ${on?'checked':''}> ${emoji} ${label}</label>`;
+  }).join('');
   root.innerHTML = `
     <div class="space-y-5">
       <header><h2 class="text-2xl font-semibold">Generate meal ideas</h2>
-        <p class="text-stone-600 mt-1">Describe what kind of menu you want this week. Claude returns 5 breakfasts, 5 lunches, 5 dinners, and 5 snacks tailored to both profiles.</p></header>
+        <p class="text-stone-600 mt-1">Choose which meals you're planning this week, describe the menu you want, and Claude returns ${OPTIONS_PER_CATEGORY} tailored options in each selected category.</p></header>
+      <section class="bg-white p-5 rounded-lg border border-stone-200">
+        <label class="block text-sm font-medium mb-2">Which meals are you planning this week?</label>
+        <div id="cat-toggles" class="flex flex-wrap gap-2">${catToggles}</div>
+        <p class="text-xs text-stone-500 mt-2">Unchecked categories are skipped everywhere — no options, picks, or shopping items for them.</p>
+      </section>
       <section class="bg-white p-5 rounded-lg border border-stone-200">
         <label class="block text-sm font-medium mb-1">Menu prompt</label>
         <textarea id="prompt" rows="5" placeholder="e.g., Mediterranean theme this week, big batch prep on Sunday. Lean toward bowls and sheet-pan dinners. Include one breakfast that travels well."
@@ -225,7 +273,9 @@ function renderGenerate(root) {
           <span id="gen-status" class="text-sm text-stone-600"></span>
         </div>
         ${!state.apiKey ? `<p class="mt-3 text-sm text-amber-700">No API key set. <a href="#setup" class="underline">Add one in Setup</a> first.</p>` : ''}
+        <p class="mt-3 text-xs text-stone-500">Variety memory: avoiding repeats of ${recentCount} recently suggested meal${recentCount===1?'':'s'}.${recentCount ? ` <button id="clear-recent" class="underline hover:text-stone-700">Clear</button>` : ''}</p>
       </section>
+      ${renderImportCard()}
       <div id="results"></div>
     </div>`;
   document.querySelectorAll('.quick-prompt').forEach(btn => {
@@ -234,8 +284,99 @@ function renderGenerate(root) {
   if (document.getElementById('include-favs')) {
     document.getElementById('include-favs').onchange = e => { state.includeFavoritesInGen = e.target.checked; saveState(); };
   }
+  document.querySelectorAll('.cat-toggle').forEach(cb => {
+    cb.onchange = () => {
+      const set = new Set(activeCats());
+      if (cb.checked) set.add(cb.getAttribute('data-cat')); else set.delete(cb.getAttribute('data-cat'));
+      // preserve canonical order
+      state.activeCategories = CATEGORIES.filter(c => set.has(c));
+      if (state.activeCategories.length === 0) { state.activeCategories = [cb.getAttribute('data-cat')]; cb.checked = true; toast('Keep at least one meal type'); }
+      saveState();
+      renderGenerate(root);
+    };
+  });
+  const clearRecent = document.getElementById('clear-recent');
+  if (clearRecent) clearRecent.onclick = () => { state.recentMeals = []; saveState(); toast('Variety memory cleared'); renderGenerate(root); };
+  attachImportHandlers(root);
   document.getElementById('generate-btn').onclick = onGenerate;
   if (state.lastGeneration) renderResults(state.lastGeneration.meals);
+}
+
+/* ----- IMPORT-YOUR-OWN-RECIPE ------------------------------- */
+function renderImportCard() {
+  const imported = state.importedMeals || [];
+  const cats = CATEGORY_META.map(([id,label]) => `<option value="${id}">${label}</option>`).join('');
+  const list = imported.length ? `<div class="mt-3 text-sm">
+      <div class="font-medium text-stone-700 mb-1">Your imported recipes (${imported.length}):</div>
+      <ul class="space-y-1">${imported.map((x,i) => `<li class="flex items-center gap-2">
+        <span class="pill ${DIET_META[x.meal.diet]?.cls || 'bg-stone-100 text-stone-700'}">${CAT_LABELS[x.category] || x.category}</span>
+        <span class="flex-1">${escapeHtml(x.meal.name)}</span>
+        <button data-remove-import="${i}" class="text-red-600 hover:bg-red-50 rounded px-2">✕</button></li>`).join('')}</ul>
+    </div>` : '';
+  return `<section class="bg-white p-5 rounded-lg border border-stone-200">
+    <details>
+      <summary class="font-semibold cursor-pointer">➕ Add your own recipe <span class="text-sm font-normal text-stone-500">(paste one you found online)</span></summary>
+      <div class="mt-3 space-y-3">
+        <p class="text-sm text-stone-600">Paste the full recipe text — ingredients and steps. Claude structures it, estimates macros, and adds it as an option in the category you choose. It stays available even when you regenerate.</p>
+        <div class="flex flex-wrap items-center gap-2">
+          <label class="text-sm">Category
+            <select id="import-cat" class="ml-1 px-2 py-1.5 border border-stone-300 rounded-md text-sm">${cats}</select>
+          </label>
+        </div>
+        <textarea id="import-text" rows="6" placeholder="Paste the recipe here — title, ingredients with amounts, and instructions. The more complete, the better the macro estimate."
+          class="w-full px-3 py-2 border border-stone-300 rounded-md text-sm"></textarea>
+        <div class="flex items-center gap-3">
+          <button id="import-btn" class="px-4 py-2 bg-emerald-700 text-white rounded-md font-medium hover:bg-emerald-800 disabled:opacity-60 flex items-center gap-2">
+            <span id="import-spinner" class="hidden"><span class="spinner"></span></span>
+            <span id="import-label">Add to options</span>
+          </button>
+          <span id="import-status" class="text-sm text-stone-600"></span>
+        </div>
+        ${list}
+      </div>
+    </details>
+  </section>`;
+}
+function attachImportHandlers(root) {
+  const btn = document.getElementById('import-btn');
+  if (btn) btn.onclick = async () => {
+    if (!state.apiKey) { toast('Set an API key in Setup'); return; }
+    const text = document.getElementById('import-text').value.trim();
+    const category = document.getElementById('import-cat').value;
+    if (!text) { toast('Paste a recipe first'); return; }
+    const sp = document.getElementById('import-spinner'), lbl = document.getElementById('import-label'), stat = document.getElementById('import-status');
+    sp.classList.remove('hidden'); lbl.textContent = 'Reading recipe…'; btn.disabled = true; stat.textContent = '';
+    try {
+      const meal = await callClaudeForImportedRecipe(text, category);
+      meal.id = uid(); meal.category = category; meal.imported = true;
+      state.importedMeals.push({ meal, category });
+      // make sure the category is active so the import is visible downstream
+      if (!activeCats().includes(category)) { const set = new Set(activeCats()); set.add(category); state.activeCategories = CATEGORIES.filter(c => set.has(c)); }
+      // inject into the current generation set if one exists
+      if (state.lastGeneration) {
+        if (!state.lastGeneration.meals[category]) state.lastGeneration.meals[category] = [];
+        state.lastGeneration.meals[category].push(meal);
+      }
+      saveState();
+      toast(`Added "${meal.name}" to ${category}`);
+      renderGenerate(root);
+    } catch (e) {
+      console.error(e);
+      stat.innerHTML = `<span class="text-red-700">Error: ${escapeHtml(e.message)}</span>`;
+    } finally { sp.classList.add('hidden'); lbl.textContent = 'Add to options'; btn.disabled = false; }
+  };
+  document.querySelectorAll('[data-remove-import]').forEach(b => {
+    b.onclick = () => {
+      const i = Number(b.getAttribute('data-remove-import'));
+      const removed = state.importedMeals[i];
+      state.importedMeals.splice(i, 1);
+      // also remove from current generation set if present
+      if (removed && state.lastGeneration && state.lastGeneration.meals[removed.category]) {
+        state.lastGeneration.meals[removed.category] = state.lastGeneration.meals[removed.category].filter(m => m.id !== removed.meal.id);
+      }
+      saveState(); renderGenerate(root);
+    };
+  });
 }
 function setGenerateLoading(loading, label = '') {
   const sp = document.getElementById('gen-spinner');
@@ -254,8 +395,10 @@ async function onGenerate() {
   setGenerateLoading(true);
   try {
     const result = await callClaudeForMeals(userPrompt);
+    recordRecentMeals(result);
+    injectImportedMeals(result);
     state.lastGeneration = { prompt: userPrompt, timestamp: Date.now(), meals: result };
-    state.picks = { breakfast: [], lunch: [], dinner: [], snack: [] };
+    state.picks = { breakfast: [], lunch: [], dinner: [], snack: [], dessert: [] };
     saveState();
     renderResults(result);
   } catch (e) {
@@ -267,7 +410,7 @@ async function onGenerate() {
 function renderResults(meals) {
   const root = document.getElementById('results');
   if (!root) return;
-  const order = [['breakfast','Breakfast','☕'],['lunch','Lunch','🥙'],['dinner','Dinner','🍽️'],['snack','Snacks','🍎']];
+  const order = CATEGORY_META.filter(([k]) => activeCats().includes(k) || (meals[k] || []).length > 0);
   root.innerHTML = `<div class="space-y-6 mt-2">
     ${order.map(([key,label,emoji]) => `
       <section data-category="${key}">
@@ -286,6 +429,31 @@ function renderResults(meals) {
   const gp = document.getElementById('go-pick'); if (gp) gp.onclick = () => go('picks');
 }
 
+/* Collect meal names from a generation (object of category->meals) or an array,
+ * and prepend them to the rolling recent-meals memory (deduped, capped). */
+function recordRecentMeals(mealsOrArray) {
+  const names = [];
+  if (Array.isArray(mealsOrArray)) mealsOrArray.forEach(m => m && m.name && names.push(m.name));
+  else CATEGORIES.forEach(cat => (mealsOrArray[cat] || []).forEach(m => m && m.name && names.push(m.name)));
+  const seen = new Set();
+  const merged = [];
+  [...names, ...(state.recentMeals || [])].forEach(n => {
+    const key = String(n).toLowerCase().trim();
+    if (key && !seen.has(key)) { seen.add(key); merged.push(n); }
+  });
+  state.recentMeals = merged.slice(0, RECENT_MEALS_CAP);
+}
+
+/* Re-add any user-imported recipes into a fresh generation result so they
+ * survive regeneration and keep showing up as options in their category. */
+function injectImportedMeals(result) {
+  (state.importedMeals || []).forEach(({ meal, category }) => {
+    if (!result[category]) result[category] = [];
+    // avoid duplicating if already present by id
+    if (!result[category].some(m => m.id === meal.id)) result[category].push(meal);
+  });
+}
+
 /* ----- MEAL CARD -------------------------------------------- */
 function isFavorite(meal) { return state.favorites.some(f => f.name === meal.name && f.category === meal.category); }
 function mealCard(m, category, pickable, isPicked) {
@@ -297,7 +465,9 @@ function mealCard(m, category, pickable, isPicked) {
        <input type="checkbox" data-pick="${m.id}" data-cat="${category}" ${isPicked?'checked':''} class="w-5 h-5 accent-emerald-600">
        <span class="text-sm font-medium">${isPicked?'Picked':'Pick'}</span></label>` : '';
   const linkHtml = m.recipeUrl ? `<a href="${escapeHtml(m.recipeUrl)}" target="_blank" rel="noopener" class="text-sm text-emerald-700 underline">Recipe link ↗</a>` : '';
-  const addonHtml = m.carbAddon ? `<div class="mt-2 text-xs text-stone-600 italic">+ optional carb add-on: ${escapeHtml(m.carbAddon.amount)} ${escapeHtml(m.carbAddon.unit)} ${escapeHtml(m.carbAddon.item)} (+${m.carbAddon.macros?.kcal||0} kcal)</div>` : '';
+  const diet = DIET_META[m.diet];
+  const dietPill = diet ? `<span class="pill ${diet.cls}">${diet.label}</span>` : '';
+  const importedPill = m.imported ? `<span class="pill bg-violet-100 text-violet-800">Imported</span>` : '';
   return `<article class="rounded-lg border border-stone-200 ${ringClass} p-4 shadow-sm" data-meal-id="${m.id}">
     <div class="flex items-start justify-between gap-2">
       <div class="flex items-start gap-2 flex-1 min-w-0">
@@ -315,8 +485,9 @@ function mealCard(m, category, pickable, isPicked) {
       <span class="pill bg-amber-100 text-amber-800">${macros.carbs||'?'}g C</span>
       <span class="pill bg-yellow-100 text-yellow-800">${macros.fat||'?'}g F</span>
       <span class="pill bg-emerald-100 text-emerald-800">batch of ${m.servings||'?'}</span>
+      ${dietPill}
+      ${importedPill}
     </div>
-    ${addonHtml}
     <details class="mt-3">
       <summary class="text-sm font-medium text-emerald-700 hover:text-emerald-900">Show ingredients & recipe</summary>
       <div class="mt-2 text-sm space-y-2">
@@ -374,7 +545,7 @@ function attachMealCardHandlers() {
 }
 function findMealById(id) {
   const meals = state.lastGeneration?.meals || {};
-  for (const cat of ['breakfast','lunch','dinner','snack']) {
+  for (const cat of CATEGORIES) {
     const m = (meals[cat] || []).find(x => x.id === id); if (m) return m;
   }
   return state.favorites.find(f => f.id === id);
@@ -395,6 +566,7 @@ async function onMoreLikeThis(meal, category, btn) {
     if (!state.lastGeneration) state.lastGeneration = { prompt: '', timestamp: Date.now(), meals: { breakfast:[],lunch:[],dinner:[],snack:[] } };
     if (!state.lastGeneration.meals[category]) state.lastGeneration.meals[category] = [];
     newMeals.forEach(m => { m.id = uid(); m.category = category; });
+    recordRecentMeals(newMeals);
     state.lastGeneration.meals[category].push(...newMeals);
     saveState();
     const grid = document.getElementById(`grid-${category}`);

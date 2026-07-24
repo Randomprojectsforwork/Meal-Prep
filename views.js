@@ -24,25 +24,43 @@ async function callClaude(body) {
 const MEAL_SCHEMA_SPEC = `Each Meal object:
 {
   "name": "string", "description": "1-2 sentence", "servings": <int>,
+  "diet": "vegetarian" | "flexitarian" | "meat",
   "ingredients": [ { "item": "lowercase name", "amount": <number>, "unit": "cup|tbsp|tsp|oz|lb|g|ml|whole|clove|pinch|...", "aisle": "produce|meat|seafood|dairy|eggs|pantry|bakery|frozen|condiments|spices|other", "notes": "optional" } ],
   "instructions": "Numbered steps separated by newlines",
   "prepNotes": "1 sentence bulk-prep tip",
   "macrosPerServing": { "kcal": <int>, "protein": <int>, "carbs": <int>, "fat": <int> },
-  "carbAddon": null OR { "item": "...", "amount": <number>, "unit": "...", "macros": {...} },
   "recipeUrl": null OR "https://real-public-url"
 }
-Rules: amount must be number (0.25, 0.5 — never strings like "1/4"). Include carbAddon on 60%+ of lunches/dinners. recipeUrl only when HIGH CONFIDENCE real, otherwise null. All ingredient quantities are TOTAL for the batch.`;
+Rules: amount must be number (0.25, 0.5 — never strings like "1/4"). recipeUrl only when HIGH CONFIDENCE real, otherwise null. All ingredient quantities are TOTAL for the batch.
+diet field: "vegetarian" = no meat/poultry/fish; "meat" = built around meat, poultry, or seafood; "flexitarian" = plant-forward where the meat/fish is a small accent or is easily omitted.`;
 
 async function callClaudeForMeals(userPrompt) {
   const pA = state.profiles.a, pB = state.profiles.b;
+  const cats = activeCats();
+  const catNoun = { breakfast:'breakfasts', lunch:'lunches', dinner:'dinners', snack:'snacks', dessert:'desserts' };
   const favsBlock = (state.includeFavoritesInGen && state.favorites.length > 0)
     ? `\n\nUSER'S FAVORITED MEALS (lean toward similar styles):\n${state.favorites.map(f => `- ${f.name} (${f.category}): ${f.description}`).join('\n')}`
     : '';
+  // Anti-repetition memory: tell the model what NOT to repeat.
+  const recent = (state.recentMeals || []).slice(0, 40);
+  const avoidBlock = recent.length
+    ? `\n\nDO NOT REPEAT these recently suggested meals (or close variants). Pick genuinely different dishes, cuisines, and proteins:\n${recent.map(n => `- ${n}`).join('\n')}`
+    : '';
+  const shape = '{ ' + cats.map(c => `"${c}": [Meal x${OPTIONS_PER_CATEGORY}]`).join(', ') + ' }';
+  const categoryGuidance = [
+    cats.includes('snack')   ? 'Snacks: simple, ~150-350 kcal, servings=1 each.' : '',
+    cats.includes('dessert') ? 'Desserts: make-ahead treats meant as ONE shared batch for the week (servings = the whole batch, e.g. 8-12). Keep them reasonable in sugar.' : '',
+  ].filter(Boolean).join(' ');
+  const dietCats = cats.filter(c => c === 'breakfast' || c === 'lunch' || c === 'dinner');
+  const dietRule = dietCats.length
+    ? `\nDIET VARIETY (important): within EACH of ${dietCats.join(', ')}, deliberately spread the "diet" field across the ${OPTIONS_PER_CATEGORY} options so each category includes at least two "vegetarian", at least two "meat", and at least one "flexitarian". Never return all-vegetarian or all-meat for a category unless THIS WEEK explicitly asks for a single diet.`
+    : '';
   const sys = `You are a meal prep assistant for a couple. Output ONLY a JSON object — no prose, no markdown.
-{ "breakfast": [Meal x5], "lunch": [Meal x5], "dinner": [Meal x5], "snack": [Meal x5] }
+${shape}
 ${MEAL_SCHEMA_SPEC}
-Snacks: simple, ~150-350 kcal, servings=1 each. Vary cuisines unless prompt requests a theme. Optimize for bulk prep (holds 3-5 days refrigerated).`;
-  const userMsg = `Generate this week's meal plan options.
+${categoryGuidance}
+Vary cuisines, proteins, and cooking methods widely unless the prompt requests a theme. Optimize for bulk prep (holds 3-5 days refrigerated).${dietRule}`;
+  const userMsg = `Generate this week's meal plan options for these categories only: ${cats.join(', ')}. Provide exactly ${OPTIONS_PER_CATEGORY} options in each.
 
 PERSON A: ${pA.name}
 - ${pA.weightLbs} lbs, ${pA.gender}
@@ -58,18 +76,21 @@ PERSON B: ${pB.name}
 - Daily: ~${pB.kcalTarget} kcal, ~${pB.proteinTarget}g protein, carbs ${pB.carbRangeLow}-${pB.carbRangeHigh}g
 - Notes: ${pB.notes}
 
-GENERAL STYLE: ${state.styleNotes || '(none)'}${favsBlock}
+GENERAL STYLE: ${state.styleNotes || '(none)'}${favsBlock}${avoidBlock}
 
 THIS WEEK: ${userPrompt}
 
-Aim macros at A's per-meal needs (~25% kcal breakfast, ~30% lunch, ~30% dinner, ~15% snacks). B eats smaller portion — use carbAddon generously so she can add rice/tortilla/fruit. Return ONLY JSON.`;
-  const text = await callClaude({ model: state.model || 'claude-sonnet-4-5', max_tokens: 16000, system: sys, messages: [{ role:'user', content: userMsg }] });
+Size macros at A's per-meal needs (~25% kcal breakfast, ~30% lunch, ~30% dinner, ~15% snacks); B simply eats fewer servings of the same dish. Return ONLY JSON with the keys: ${cats.join(', ')}.`;
+  const maxTokens = Math.min(60000, 6000 + cats.length * OPTIONS_PER_CATEGORY * 900);
+  const text = await callClaude({ model: state.model || 'claude-sonnet-4-5', max_tokens: maxTokens, temperature: 1, system: sys, messages: [{ role:'user', content: userMsg }] });
   const parsed = extractJson(text);
   if (!parsed) throw new Error('Could not parse JSON. First 200 chars: ' + text.slice(0,200));
-  ['breakfast','lunch','dinner','snack'].forEach(cat => {
+  cats.forEach(cat => {
     if (!Array.isArray(parsed[cat])) parsed[cat] = [];
     parsed[cat].forEach(m => { m.id = uid(); m.category = cat; });
   });
+  // guarantee every category key exists so downstream code never sees undefined
+  CATEGORIES.forEach(cat => { if (!Array.isArray(parsed[cat])) parsed[cat] = []; });
   return parsed;
 }
 async function callClaudeForMoreLikeThis(referenceMeal, category, count = 2) {
@@ -79,16 +100,41 @@ async function callClaudeForMoreLikeThis(referenceMeal, category, count = 2) {
 REFERENCE:
 ${JSON.stringify(referenceMeal, null, 2)}
 
-A: ~${state.profiles.a.kcalTarget} kcal/day. B: ~${state.profiles.b.kcalTarget} kcal/day, use carbAddon.
+A: ~${state.profiles.a.kcalTarget} kcal/day. B: ~${state.profiles.b.kcalTarget} kcal/day (B just eats fewer servings).
 
 Return ONLY a JSON array of ${count} Meal objects.`;
-  const text = await callClaude({ model: state.model || 'claude-sonnet-4-5', max_tokens: 8000, system: sys, messages: [{ role:'user', content: userMsg }] });
+  const text = await callClaude({ model: state.model || 'claude-sonnet-4-5', max_tokens: 8000, temperature: 1, system: sys, messages: [{ role:'user', content: userMsg }] });
   const parsed = extractJson(text);
   if (!parsed) throw new Error('Could not parse JSON. First 200 chars: ' + text.slice(0,200));
   const arr = Array.isArray(parsed) ? parsed : (parsed.meals || []);
   if (!Array.isArray(arr) || arr.length === 0) throw new Error('No meals in response');
   return arr;
 }
+
+async function callClaudeForImportedRecipe(recipeText, category) {
+  const isDessert = category === 'dessert';
+  const sys = `You convert a pasted recipe into ONE Meal JSON object. Output ONLY the JSON object — no prose, no markdown.
+${MEAL_SCHEMA_SPEC}
+Guidance:
+- Read the pasted recipe and capture its real ingredients, amounts, and steps. Convert fractions to decimals (1/2 -> 0.5).
+- If the recipe states servings/yield, use it; otherwise estimate a sensible batch size.
+- Estimate macrosPerServing from the ingredients if the recipe doesn't give them. Reasonable estimates are fine.
+- Assign each ingredient a grocery "aisle". Set the "diet" field accurately.
+${isDessert ? '- This is a DESSERT: servings should be the whole make-ahead batch (e.g. 8-12).' : ''}
+- If a source URL appears in the text and looks like a real public recipe page, put it in recipeUrl; otherwise null.
+Return ONLY the JSON object for this ${category}.`;
+  const userMsg = `Category: ${category}\n\nPASTED RECIPE:\n${recipeText}\n\nReturn ONLY one Meal JSON object.`;
+  const text = await callClaude({ model: state.model || 'claude-sonnet-4-5', max_tokens: 4000, system: sys, messages: [{ role:'user', content: userMsg }] });
+  const parsed = extractJson(text);
+  if (!parsed) throw new Error('Could not parse recipe. First 200 chars: ' + text.slice(0,200));
+  const meal = Array.isArray(parsed) ? parsed[0] : (parsed.name ? parsed : (parsed.meal || null));
+  if (!meal || !meal.name) throw new Error('Could not read a recipe from that text');
+  if (!Array.isArray(meal.ingredients)) meal.ingredients = [];
+  if (!meal.macrosPerServing) meal.macrosPerServing = {};
+  if (!meal.servings) meal.servings = 1;
+  return meal;
+}
+
 function extractJson(text) {
   try { return JSON.parse(text); } catch {}
   const f = text.match(/```(?:json)?\s*([\s\S]*?)```/);
@@ -165,7 +211,7 @@ function renderPicks(root) {
     return;
   }
   const meals = state.lastGeneration.meals;
-  const order = [['breakfast','Breakfast','☕'],['lunch','Lunch','🥙'],['dinner','Dinner','🍽️'],['snack','Snacks','🍎']];
+  const order = CATEGORY_META.filter(([k]) => activeCats().includes(k) || (meals[k] || []).length > 0);
   root.innerHTML = `<div class="space-y-5">
     <header><h2 class="text-2xl font-semibold">Pick your top 3 in each category</h2>
       <p class="text-stone-600 mt-1">Select up to 3 per category. ★ saves meals; "More like this" adds 2 similar ideas.</p></header>
@@ -188,7 +234,7 @@ function renderPicks(root) {
   attachMealCardHandlers();
   attachExtrasHandlers('A');
   document.getElementById('go-share').onclick = () => {
-    const all = ['breakfast','lunch','dinner','snack'].every(c => state.picks[c].length > 0);
+    const all = activeCats().every(c => (state.picks[c] || []).length > 0);
     if (!all && !confirm("You haven't picked in every category. Continue anyway?")) return;
     go('share');
   };
@@ -267,11 +313,13 @@ async function fetchFromPasteService(id) {
 /* ----- SHARE VIEW ------------------------------------------- */
 function buildPayload() {
   const meals = state.lastGeneration.meals;
+  const cats = activeCats();
   const picked = {};
-  ['breakfast','lunch','dinner','snack'].forEach(cat => {
-    picked[cat] = state.picks[cat].map(id => (meals[cat] || []).find(m => m.id === id)).filter(Boolean);
+  cats.forEach(cat => {
+    picked[cat] = (state.picks[cat] || []).map(id => (meals[cat] || []).find(m => m.id === id)).filter(Boolean);
   });
   return { v: 2, profiles: state.profiles, prompt: state.lastGeneration.prompt, picks: picked,
+           activeCategories: cats,
            weeklyExtrasA: state.weeklyExtrasA, pantryStaples: state.pantryStaples, from: state.profiles.a.name };
 }
 function buildShareLink() {
@@ -285,12 +333,12 @@ function renderShare(root) {
     return;
   }
   const { url, compressed } = buildShareLink();
-  const counts = ['breakfast','lunch','dinner','snack'].map(c => state.picks[c].length);
+  const pickSummary = activeCats().map(c => `${(state.picks[c] || []).length} ${c}`).join(', ');
   root.innerHTML = `<div class="space-y-5">
     <header><h2 class="text-2xl font-semibold">Share with your partner</h2>
       <p class="text-stone-600 mt-1">Generate a short link they can tap from their phone.</p></header>
     <section class="bg-white p-5 rounded-lg border border-stone-200">
-      <div class="text-sm text-stone-600 mb-3">Your picks: ${counts[0]} breakfast, ${counts[1]} lunch, ${counts[2]} dinner, ${counts[3]} snack. Plus ${state.weeklyExtrasA.length} extra item${state.weeklyExtrasA.length===1?'':'s'}.</div>
+      <div class="text-sm text-stone-600 mb-3">Your picks: ${pickSummary}. Plus ${state.weeklyExtrasA.length} extra item${state.weeklyExtrasA.length===1?'':'s'}.</div>
       <div class="mb-5">
         <label class="block text-sm font-medium text-stone-700 mb-1">Short link (SMS-friendly) ⭐</label>
         <div class="flex gap-2">
