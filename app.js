@@ -515,15 +515,39 @@ function setGenerateLoading(loading, label = '') {
   if (sp) sp.classList.toggle('hidden', !loading);
   if (btn) btn.disabled = loading;
   if (lbl) lbl.textContent = loading ? (label || 'Calling Claude…') : 'Generate meals';
-  if (stat) stat.innerHTML = loading ? `<span class="text-stone-500">Typically 20–60s</span>` : '';
+  if (stat && !loading) stat.innerHTML = '';
 }
+let genTimer = null;
 async function onGenerate() {
   const userPrompt = document.getElementById('prompt').value.trim();
   if (!state.apiKey) { toast('Set an API key in Setup'); return; }
   if (!userPrompt) { toast('Enter a prompt'); return; }
   setGenerateLoading(true);
+  const started = Date.now();
+  let last = null;
+  const paint = () => {
+    const stat = document.getElementById('gen-status'); if (!stat) return;
+    const secs = Math.round((Date.now() - started) / 1000);
+    const elapsed = secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, '0')}s`;
+    const parts = last ? Object.entries(last).map(([cat, p]) => {
+      const icon = p.status === 'done' ? '✓' : p.status === 'failed' ? '✕' : '…';
+      const cls = p.status === 'done' ? 'text-emerald-700' : p.status === 'failed' ? 'text-red-700' : 'text-stone-500';
+      return `<span class="${cls}">${icon} ${cat} ${p.done}/${OPTIONS_PER_CATEGORY}</span>`;
+    }).join(' · ') : '';
+    stat.innerHTML = `<span class="text-stone-500">${elapsed} — usually 1–3 min.</span> ${parts}`;
+    if (last) {
+      const total = Object.values(last).reduce((s, p) => s + p.done, 0);
+      const lbl = document.getElementById('gen-label');
+      if (lbl) lbl.textContent = `Writing recipes… ${total}/${Object.keys(last).length * OPTIONS_PER_CATEGORY}`;
+    }
+  };
+  clearInterval(genTimer);
+  genTimer = setInterval(paint, 1000);
+  paint();
   try {
-    const result = await callClaudeForMeals(userPrompt);
+    const result = await callClaudeForMeals(userPrompt, p => { last = p; paint(); });
+    const failures = result._failures || []; delete result._failures;
+    if (failures.length) toast(`Some categories failed (${failures.map(f => f.split(':')[0]).join(', ')}). Try "Generate" again for those.`, 6000);
     recordRecentMeals(result);
     injectImportedMeals(result);
     // New week: file the old plan in History, then clear its plan + shopping state.
@@ -537,8 +561,12 @@ async function onGenerate() {
   } catch (e) {
     console.error(e);
     const stat = document.getElementById('gen-status');
+    clearInterval(genTimer);
+    setGenerateLoading(false);
     if (stat) stat.innerHTML = `<span class="text-red-700">Error: ${escapeHtml(e.message)}</span>`;
-  } finally { setGenerateLoading(false); }
+    return;
+  } finally { clearInterval(genTimer); }
+  setGenerateLoading(false);
 }
 function renderResults(meals) {
   const root = document.getElementById('results');

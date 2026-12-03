@@ -5,21 +5,48 @@
  * ============================================================ */
 
 /* ----- CLAUDE API ------------------------------------------- */
-async function callClaude(body) {
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': state.apiKey,
-      'anthropic-version': '2023-06-01',
-      'anthropic-dangerous-direct-browser-access': 'true',
-    },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) { const txt = await res.text(); throw new Error(`API ${res.status}: ${txt.slice(0,400)}`); }
-  const json = await res.json();
-  // Join every text block (newer models can return more than one content block).
-  return (json.content || []).filter(b => b && b.type === 'text').map(b => b.text).join('');
+/* Streams the response so long generations show progress and never sit silently.
+ * onText(fullTextSoFar) fires as text arrives. Aborts after timeoutMs. */
+async function callClaude(body, { onText = null, timeoutMs = 6 * 60 * 1000 } = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': state.apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      },
+      body: JSON.stringify({ ...body, stream: true }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) { const txt = await res.text(); throw new Error(`API ${res.status}: ${txt.slice(0,400)}`); }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '', text = '', stopReason = null;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+        if (!line.startsWith('data:')) continue;
+        let ev; try { ev = JSON.parse(line.slice(5).trim()); } catch { continue; }
+        if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta') { text += ev.delta.text; if (onText) onText(text); }
+        else if (ev.type === 'message_delta' && ev.delta?.stop_reason) stopReason = ev.delta.stop_reason;
+        else if (ev.type === 'error') throw new Error(`API error: ${ev.error?.message || 'unknown error'}`);
+      }
+    }
+    if (stopReason === 'max_tokens' && !extractJson(text)) throw new Error('Claude\'s reply was cut off before it finished. Try again, or pick fewer categories.');
+    return text;
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error(`Claude didn't finish within ${Math.round(timeoutMs / 60000)} minutes. Try again, or switch to a faster model in Setup.`);
+    if (e instanceof TypeError) throw new Error(`Couldn't reach the Claude API (${e.message}). Check your connection and API key.`);
+    throw e;
+  } finally { clearTimeout(timer); }
 }
 const currentModel = () => state.model || DEFAULT_MODEL;
 
@@ -39,7 +66,7 @@ const MEAL_SCHEMA_SPEC = `Each Meal object:
 Rules: amount must be number (0.25, 0.5 — never strings like "1/4"). recipeUrl only when HIGH CONFIDENCE real, otherwise null. All ingredient quantities are TOTAL for the batch. Times are realistic for a home cook making the full batch.
 diet field: "vegetarian" = no meat/poultry/fish; "meat" = built around meat, poultry, or seafood; "flexitarian" = plant-forward where the meat/fish is a small accent or is easily omitted.`;
 
-async function callClaudeForMeals(userPrompt) {
+async function callClaudeForMeals(userPrompt, onProgress = null) {
   const pA = state.profiles.a, pB = state.profiles.b;
   const cats = activeCats();
   const favsBlock = (state.includeFavoritesInGen && state.favorites.length > 0)
@@ -50,21 +77,24 @@ async function callClaudeForMeals(userPrompt) {
   const avoidBlock = recent.length
     ? `\n\nDO NOT REPEAT these recently suggested meals (or close variants). Pick genuinely different dishes, cuisines, and proteins:\n${recent.map(n => `- ${n}`).join('\n')}`
     : '';
-  const shape = '{ ' + cats.map(c => `"${c}": [Meal x${OPTIONS_PER_CATEGORY}]`).join(', ') + ' }';
+  // One request per category, run in parallel: much faster than one giant reply, and one
+  // slow or failed category doesn't sink the rest.
+  const buildPrompts = cat => {
+  const shape = `{ "${cat}": [Meal x${OPTIONS_PER_CATEGORY}] }`;
   const categoryGuidance = [
-    cats.includes('snack')   ? 'Snacks: simple, ~150-350 kcal, servings=1 each.' : '',
-    cats.includes('dessert') ? 'Desserts: make-ahead treats meant as ONE shared batch for the week (servings = the whole batch, e.g. 8-12). Keep them reasonable in sugar.' : '',
+    cat === 'snack'   ? 'Snacks: simple, ~150-350 kcal, servings=1 each.' : '',
+    cat === 'dessert' ? 'Desserts: make-ahead treats meant as ONE shared batch for the week (servings = the whole batch, e.g. 8-12). Keep them reasonable in sugar.' : '',
   ].filter(Boolean).join(' ');
-  const dietCats = cats.filter(c => c === 'breakfast' || c === 'lunch' || c === 'dinner');
-  const dietRule = dietCats.length
-    ? `\nDIET VARIETY (important): within EACH of ${dietCats.join(', ')}, deliberately spread the "diet" field across the ${OPTIONS_PER_CATEGORY} options so each category includes at least two "vegetarian", at least two "meat", and at least one "flexitarian". Never return all-vegetarian or all-meat for a category unless THIS WEEK explicitly asks for a single diet.`
+  const dietRule = ['breakfast','lunch','dinner'].includes(cat)
+    ? `\nDIET VARIETY (important): deliberately spread the "diet" field across the ${OPTIONS_PER_CATEGORY} options so they include at least two "vegetarian", at least two "meat", and at least one "flexitarian". Never return all-vegetarian or all-meat unless THIS WEEK explicitly asks for a single diet.`
     : '';
+  const otherCats = cats.filter(c => c !== cat);
   const sys = `You are a meal prep assistant for a couple. Output ONLY a JSON object — no prose, no markdown.
 ${shape}
 ${MEAL_SCHEMA_SPEC}
 ${categoryGuidance}
 Vary cuisines, proteins, and cooking methods widely unless the prompt requests a theme. Optimize for bulk prep (holds 3-5 days refrigerated).${dietRule}`;
-  const userMsg = `Generate this week's meal plan options for these categories only: ${cats.join(', ')}. Provide exactly ${OPTIONS_PER_CATEGORY} options in each.
+  const userMsg = `Generate this week's ${cat} options. Provide exactly ${OPTIONS_PER_CATEGORY} options.${otherCats.length ? ` (Other meals this week — ${otherCats.join(', ')} — are planned separately; keep ${cat} distinct from typical ${otherCats.join('/')} dishes.)` : ''}
 
 PERSON A: ${pA.name}
 - ${pA.weightLbs} lbs, ${pA.gender}
@@ -84,18 +114,36 @@ GENERAL STYLE: ${state.styleNotes || '(none)'}${favsBlock}${avoidBlock}
 
 THIS WEEK: ${userPrompt}
 
-Size macros at A's per-meal needs (~25% kcal breakfast, ~30% lunch, ~30% dinner, ~15% snacks); B simply eats fewer servings of the same dish. Return ONLY JSON with the keys: ${cats.join(', ')}.`;
-  const maxTokens = Math.min(60000, 6000 + cats.length * OPTIONS_PER_CATEGORY * 950);
-  const text = await callClaude({ model: currentModel(), max_tokens: maxTokens, temperature: 1, system: sys, messages: [{ role:'user', content: userMsg }] });
-  const parsed = extractJson(text);
-  if (!parsed) throw new Error('Could not parse JSON. First 200 chars: ' + text.slice(0,200));
-  cats.forEach(cat => {
-    if (!Array.isArray(parsed[cat])) parsed[cat] = [];
-    parsed[cat].forEach(m => { m.id = uid(); m.category = cat; });
+Size macros at A's per-meal needs (~25% kcal breakfast, ~30% lunch, ~30% dinner, ~15% snacks); B simply eats fewer servings of the same dish. Return ONLY JSON with the key: ${cat}.`;
+  return { sys, userMsg };
+  };
+
+  const progress = {};
+  cats.forEach(c => { progress[c] = { done: 0, status: 'writing' }; });
+  const report = () => { if (onProgress) onProgress(progress); };
+  report();
+  const results = await Promise.allSettled(cats.map(async cat => {
+    const { sys, userMsg } = buildPrompts(cat);
+    const text = await callClaude(
+      { model: currentModel(), max_tokens: 16000, temperature: 1, system: sys, messages: [{ role: 'user', content: userMsg }] },
+      { onText: t => { const n = (t.match(/"name"\s*:/g) || []).length; if (n !== progress[cat].done) { progress[cat].done = n; report(); } } });
+    const parsed = extractJson(text);
+    const arr = Array.isArray(parsed) ? parsed : (parsed && (parsed[cat] || parsed.meals));
+    if (!Array.isArray(arr) || !arr.length) throw new Error('could not read the reply');
+    arr.forEach(m => { m.id = uid(); m.category = cat; });
+    progress[cat] = { done: arr.length, status: 'done' }; report();
+    return arr;
+  }));
+  const out = emptyMeals(), failures = [];
+  results.forEach((r, i) => {
+    const cat = cats[i];
+    if (r.status === 'fulfilled') out[cat] = r.value;
+    else { failures.push(`${cat}: ${r.reason?.message || r.reason}`); progress[cat].status = 'failed'; }
   });
-  // guarantee every category key exists so downstream code never sees undefined
-  CATEGORIES.forEach(cat => { if (!Array.isArray(parsed[cat])) parsed[cat] = []; });
-  return parsed;
+  report();
+  if (failures.length === cats.length) throw new Error(failures.join(' · '));
+  out._failures = failures; // partial success: caller shows which categories failed
+  return out;
 }
 async function callClaudeForMoreLikeThis(referenceMeal, category, count = 2) {
   const sys = `Output ONLY a JSON array of exactly ${count} Meal objects.\n${MEAL_SCHEMA_SPEC}`;
