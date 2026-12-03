@@ -1,5 +1,7 @@
 /* ============================================================
  * MEAL PREP COORDINATOR — app.js
+ * Contains: state, router, utils, setup, generate, meal cards,
+ *           week-state helpers, history archiving
  * ============================================================ */
 
 /* ----- STATE ------------------------------------------------ */
@@ -15,6 +17,15 @@ const DEFAULT_PANTRY = [
 const KCAL_SHARES = { breakfast: 0.25, lunch: 0.30, dinner: 0.30, snack: 0.15 };
 const PREP_DAYS = 5;
 const AISLES = ['produce','meat','seafood','dairy','eggs','bakery','pantry','spices','frozen','condiments','other'];
+
+/* Claude models offered in Setup. Saved model IDs not in this list are migrated to DEFAULT_MODEL. */
+const MODELS = [
+  ['claude-sonnet-5-5', 'Claude Sonnet 5.5 (recommended)'],
+  ['claude-opus-5-5',   'Claude Opus 5.5 (slower, smarter)'],
+  ['claude-haiku-5-5',  'Claude Haiku 5.5 (fastest, cheapest)'],
+  ['claude-fable-5-2',  'Claude Fable 5.2 (most capable, priciest)'],
+];
+const DEFAULT_MODEL = 'claude-sonnet-5-5';
 
 /* All meal categories. 'dessert' is special: it is portioned as whole batches
  * for the week rather than auto-scaled to each person's daily kcal target. */
@@ -34,15 +45,20 @@ const DIET_META = {
   meat:        { label: 'Meat/Fish',   cls: 'bg-orange-100 text-orange-800' },
 };
 const RECENT_MEALS_CAP = 60;
-const OPTIONS_PER_CATEGORY = 7; // how many options Claude returns per category at Generate
+const HISTORY_CAP = 20;          // past weeks kept in history
+const OPTIONS_PER_CATEGORY = 7;  // how many options Claude returns per category at Generate
+const DEFAULT_CLEMENTINE_NOTE = `Please add these items to my Instacart cart for this week's meal prep. Quantities are what our recipes need, so pick the closest package size that covers each amount (round up). Only add what's listed. If something is unavailable, suggest a close substitute.`;
+
 /** Active categories for this week, sanitized against CATEGORIES. */
 function activeCats() {
   const a = Array.isArray(state.activeCategories) ? state.activeCategories.filter(c => CATEGORIES.includes(c)) : [];
   return a.length ? a : ['breakfast','lunch','dinner','snack'];
 }
+const emptyMeals = () => CATEGORIES.reduce((o, c) => (o[c] = [], o), {});
+const clone = x => JSON.parse(JSON.stringify(x));
 
 const defaultState = () => ({
-  apiKey: '', model: 'claude-sonnet-4-5',
+  apiKey: '', model: DEFAULT_MODEL,
   profiles: {
     a: { name: 'Person A', weightLbs: 220, gender: 'male',
          activity: 'Daily exercise 45 min + 10k steps', goal: 'Lose 1 lb/week',
@@ -58,15 +74,22 @@ const defaultState = () => ({
   pantryStaples: DEFAULT_PANTRY.map(x => ({ ...x })),
   weeklyExtrasA: [],
   lastGeneration: null,
-  picks: { breakfast: [], lunch: [], dinner: [], snack: [], dessert: [] },
+  picks: emptyMeals(),
   activeCategories: ['breakfast','lunch','dinner','snack'],
   recentMeals: [],          // rolling list of recently suggested meal names (anti-repetition)
   importedMeals: [],        // user-pasted recipes: [{ meal, category }] (persist across regeneration)
   includeFavoritesInGen: false,
   finalPlan: null,
-  checkedItems: {},
-  scaledRecipes: {},        // mealId -> { targetServings, name, ingredients, instructions, prepNotes }
+  history: [],              // past weeks: [{ id, createdAt, savedAt, prompt, activeCategories, meals, selections, weeklyExtrasA, weeklyExtrasB }]
+  // ---- per-week shopping state (cleared by resetWeekState) ----
+  checkedItems: {},         // in-store mode: item name -> bought
+  weekHave: {},             // item name -> true (have it, don't buy) | false (need it, overrides alwaysHave)
+  scaledRecipes: {},        // mealId -> { targetServings, name, ingredients, instructions, prepNotes, prep/cook/totalMinutes }
   consolidatedShopping: {}, // { hash, items: [...] }
+  // ---- persistent shopping preferences ----
+  alwaysHave: [],           // item names always on hand -> default to "have it" every week
+  shopMode: 'plan',         // 'plan' (need/have) | 'store' (check off while shopping)
+  clementineNote: DEFAULT_CLEMENTINE_NOTE,
 });
 
 let state = loadState();
@@ -78,17 +101,93 @@ function loadState() {
     // Ensure picks has an array for every category (older saves predate 'dessert').
     merged.picks = merged.picks || {};
     CATEGORIES.forEach(c => { if (!Array.isArray(merged.picks[c])) merged.picks[c] = []; });
-    if (!Array.isArray(merged.recentMeals)) merged.recentMeals = [];
-    if (!Array.isArray(merged.importedMeals)) merged.importedMeals = [];
+    ['recentMeals','importedMeals','history','alwaysHave','favorites'].forEach(k => { if (!Array.isArray(merged[k])) merged[k] = []; });
+    ['checkedItems','weekHave','scaledRecipes','consolidatedShopping'].forEach(k => { if (!merged[k] || typeof merged[k] !== 'object') merged[k] = {}; });
     if (!Array.isArray(merged.activeCategories) || merged.activeCategories.length === 0)
       merged.activeCategories = ['breakfast','lunch','dinner','snack'];
+    // Migrate retired model IDs (e.g. claude-sonnet-4-5) to the current default.
+    if (!MODELS.some(([id]) => id === merged.model)) merged.model = DEFAULT_MODEL;
+    if (typeof merged.clementineNote !== 'string') merged.clementineNote = DEFAULT_CLEMENTINE_NOTE;
     return merged;
   } catch (e) { return defaultState(); }
 }
-function saveState() { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+function saveState() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+  catch (e) { console.error(e); toast('Could not save — browser storage may be full. Delete some old weeks in History.', 4000); }
+}
+
+/* ----- WEEK STATE & HISTORY --------------------------------- */
+/** Clear everything that belongs to one week's shopping/recipes so it never leaks into the next. */
+function resetWeekState() {
+  state.checkedItems = {};
+  state.weekHave = {};
+  state.scaledRecipes = {};
+  state.consolidatedShopping = {};
+}
+/** Selected meals of a final plan, each tagged with its category. */
+function selectedMealsOf(fp) {
+  const out = [];
+  if (!fp || !fp.picks) return out;
+  CATEGORIES.forEach(cat => (fp.picks[cat] || []).forEach(m => {
+    const sel = fp.selections?.[m.id];
+    if (sel && sel.selected) out.push({ ...m, category: cat });
+  }));
+  return out;
+}
+/** Save (or update) the current final plan in history. No-op until at least one meal is selected. */
+function archiveCurrentWeek({ silent = true } = {}) {
+  const fp = state.finalPlan;
+  const meals = selectedMealsOf(fp);
+  if (!meals.length) return null;
+  if (!fp.historyId) fp.historyId = uid();
+  const existing = state.history.find(h => h.id === fp.historyId);
+  const selections = {};
+  meals.forEach(m => { selections[m.id] = clone(fp.selections[m.id]); });
+  const entry = {
+    id: fp.historyId,
+    createdAt: existing?.createdAt || Date.now(),
+    savedAt: Date.now(),
+    prompt: fp.prompt || '',
+    activeCategories: fp.activeCategories || [],
+    meals: clone(meals),
+    selections,
+    weeklyExtrasA: clone(fp.weeklyExtrasA || []),
+    weeklyExtrasB: clone(fp.weeklyExtrasB || []),
+  };
+  state.history = [entry, ...state.history.filter(h => h.id !== entry.id)]
+    .sort((x, y) => y.createdAt - x.createdAt)
+    .slice(0, HISTORY_CAP);
+  saveState();
+  if (!silent) toast('Week saved to History');
+  return entry;
+}
+/** Make `fp` the current final plan. Archives the previous week unless it's the same generation. */
+function startNewFinalPlan(fp) {
+  const prev = state.finalPlan;
+  if (prev && prev.genTs && fp.genTs && prev.genTs === fp.genTs && prev.historyId) {
+    fp.historyId = prev.historyId; // same week, re-finalized — keep one history entry
+  } else {
+    archiveCurrentWeek();
+    fp.historyId = fp.historyId || uid();
+  }
+  resetWeekState();
+  state.finalPlan = fp;
+  saveState();
+}
+/** Patch a meal (by id) wherever it is stored: plan, generation, favorites, imports, history. */
+function updateMealEverywhere(id, patch) {
+  const apply = m => { if (m && m.id === id) Object.assign(m, patch); };
+  CATEGORIES.forEach(c => {
+    (state.finalPlan?.picks?.[c] || []).forEach(apply);
+    (state.lastGeneration?.meals?.[c] || []).forEach(apply);
+  });
+  state.favorites.forEach(apply);
+  state.importedMeals.forEach(x => apply(x.meal));
+  state.history.forEach(h => (h.meals || []).forEach(apply));
+}
 
 /* ----- ROUTER ----------------------------------------------- */
-const routes = ['setup','generate','picks','share','review','shopping','recipes','favorites','pantry'];
+const routes = ['setup','generate','picks','share','review','shopping','recipes','history','favorites','pantry'];
 function currentRoute() {
   const h = location.hash.replace(/^#/, '');
   const base = h.split('?')[0] || 'setup';
@@ -109,14 +208,16 @@ function routeParams() {
 }
 function go(route, params = {}) {
   const qs = Object.entries(params).map(([k,v]) => `${k}=${v}`).join('&');
-  location.hash = qs ? `${route}?${qs}` : route;
+  const target = qs ? `${route}?${qs}` : route;
+  if (location.hash.replace(/^#/, '') === target) render(); else location.hash = target;
 }
-window.addEventListener('hashchange', render);
+window.addEventListener('hashchange', () => { render(); window.scrollTo(0, 0); });
 
 /* ----- UTIL ------------------------------------------------- */
 let toastTimer = null;
 function toast(msg, ms = 2200) {
   const el = document.getElementById('toast');
+  if (!el) return;
   el.textContent = msg;
   el.style.opacity = '1';
   if (toastTimer) clearTimeout(toastTimer);
@@ -125,11 +226,35 @@ function toast(msg, ms = 2200) {
 const escapeHtml = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 const round = (n, p = 0) => { const f = Math.pow(10, p); return Math.round(n * f) / f; };
 const uid = () => Math.random().toString(36).slice(2, 10);
-function copyToClipboard(text) {
+function copyToClipboard(text, okMsg = 'Copied to clipboard') {
+  if (!navigator.clipboard) { toast('Copy failed — select & copy manually'); return Promise.resolve(false); }
   return navigator.clipboard.writeText(text).then(
-    () => toast('Copied to clipboard'),
-    () => toast('Copy failed — select & copy manually')
+    () => { toast(okMsg); return true; },
+    () => { toast('Copy failed — select & copy manually'); return false; }
   );
+}
+function fmtDate(ts) {
+  return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+/* ----- RECIPE TIMES ----------------------------------------- */
+function mealTimes(m) {
+  if (!m) return null;
+  const prep = Number(m.prepMinutes) || 0, cook = Number(m.cookMinutes) || 0;
+  const total = Number(m.totalMinutes) || (prep + cook);
+  return total > 0 ? { prep, cook, total } : null;
+}
+function fmtMinutes(n) {
+  n = Math.round(Number(n) || 0);
+  if (n < 60) return `${n} min`;
+  const h = Math.floor(n / 60), r = n % 60;
+  return r ? `${h} h ${r} min` : `${h} h`;
+}
+function timePill(m) {
+  const t = mealTimes(m);
+  if (!t) return '';
+  const detail = t.prep ? ` · ${t.prep} hands-on` : '';
+  return `<span class="pill bg-sky-50 text-sky-800 border border-sky-200" title="Prep ${t.prep} min · cook ${t.cook} min">⏱ ${fmtMinutes(t.total)}${detail}</span>`;
 }
 
 /* ----- RENDER DISPATCH -------------------------------------- */
@@ -146,6 +271,7 @@ function render() {
   if (route === 'review')    return renderReview(app, params.d, params.u);
   if (route === 'shopping')  return renderShopping(app, params.d, params.p);
   if (route === 'recipes')   return renderRecipes(app, params.d, params.p);
+  if (route === 'history')   return renderHistory(app);
   if (route === 'favorites') return renderFavorites(app);
   if (route === 'pantry')    return renderPantry(app);
 }
@@ -153,13 +279,16 @@ function renderNav(active) {
   const links = [
     ['setup','Setup'],['generate','1. Generate'],['picks','2. Pick'],
     ['share','3. Share'],['shopping','4. Shop'],['recipes','📖 Recipes'],
-    ['favorites','★ Favs'],['pantry','🧺 Pantry'],
+    ['history','🗓 History'],['favorites','★ Favs'],['pantry','🧺 Pantry'],
   ];
-  document.getElementById('nav-links').innerHTML = links
+  const nav = document.getElementById('nav-links');
+  nav.innerHTML = links
     .map(([id,label]) => {
       const cls = id === active ? 'bg-emerald-100 text-emerald-900' : 'text-stone-600 hover:bg-stone-100';
-      return `<a href="#${id}" class="px-2.5 py-1.5 rounded-md ${cls}">${label}</a>`;
+      return `<a href="#${id}" data-nav="${id}" class="px-2.5 py-1.5 rounded-md shrink-0 ${cls}">${label}</a>`;
     }).join('');
+  const act = nav.querySelector(`[data-nav="${active}"]`);
+  if (act && act.scrollIntoView) act.scrollIntoView({ block: 'nearest', inline: 'center' });
 }
 
 /* ----- SETUP VIEW ------------------------------------------- */
@@ -176,10 +305,8 @@ function renderSetup(root) {
           class="w-full px-3 py-2 border border-stone-300 rounded-md font-mono text-sm" />
         <p class="text-xs text-stone-500 mt-1">Stored in localStorage. Get one at console.anthropic.com.</p>
         <label class="block text-sm font-medium text-stone-700 mb-1 mt-4">Model</label>
-        <select id="model" class="px-3 py-2 border border-stone-300 rounded-md text-sm">
-          <option value="claude-sonnet-4-5" ${state.model==='claude-sonnet-4-5'?'selected':''}>claude-sonnet-4-5 (recommended)</option>
-          <option value="claude-opus-4-6" ${state.model==='claude-opus-4-6'?'selected':''}>claude-opus-4-6 (slower, smarter)</option>
-          <option value="claude-haiku-4-5" ${state.model==='claude-haiku-4-5'?'selected':''}>claude-haiku-4-5 (fastest, cheapest)</option>
+        <select id="model" class="w-full sm:w-auto px-3 py-2 border border-stone-300 rounded-md text-sm">
+          ${MODELS.map(([id, label]) => `<option value="${id}" ${state.model === id ? 'selected' : ''}>${label}</option>`).join('')}
         </select>
       </section>
       ${profileCard('a', p.a, 'Person A')}
@@ -189,7 +316,7 @@ function renderSetup(root) {
         <textarea id="style-notes" rows="3" placeholder="e.g., Mediterranean-leaning, easy bulk prep on Sundays, no shellfish, love spicy food..."
           class="w-full px-3 py-2 border border-stone-300 rounded-md text-sm">${escapeHtml(state.styleNotes)}</textarea>
       </section>
-      <div class="flex gap-3">
+      <div class="flex gap-3 flex-wrap">
         <button id="save-setup" class="px-5 py-2.5 bg-emerald-700 text-white rounded-md font-medium hover:bg-emerald-800">Save & continue</button>
         <button id="reset-state" class="px-5 py-2.5 bg-white border border-stone-300 text-stone-700 rounded-md hover:bg-stone-100">Reset all data</button>
       </div>
@@ -202,7 +329,7 @@ function renderSetup(root) {
     saveState(); toast('Saved'); go('generate');
   };
   document.getElementById('reset-state').onclick = () => {
-    if (!confirm('Wipe all data (profiles, API key, picks, favorites, pantry)?')) return;
+    if (!confirm('Wipe all data (profiles, API key, picks, favorites, pantry, history)?')) return;
     localStorage.removeItem(STORAGE_KEY); state = defaultState(); render();
   };
 }
@@ -248,6 +375,7 @@ function renderGenerate(root) {
     <div class="space-y-5">
       <header><h2 class="text-2xl font-semibold">Generate meal ideas</h2>
         <p class="text-stone-600 mt-1">Choose which meals you're planning this week, describe the menu you want, and Claude returns ${OPTIONS_PER_CATEGORY} tailored options in each selected category.</p></header>
+      ${state.history.length ? `<div class="bg-sky-50 border border-sky-200 rounded-lg p-3 text-sm text-sky-900">Want a week you've already done? <a href="#history" class="underline font-medium">Re-use one from History</a> instead of generating.</div>` : ''}
       <section class="bg-white p-5 rounded-lg border border-stone-200">
         <label class="block text-sm font-medium mb-2">Which meals are you planning this week?</label>
         <div id="cat-toggles" class="flex flex-wrap gap-2">${catToggles}</div>
@@ -258,14 +386,14 @@ function renderGenerate(root) {
         <textarea id="prompt" rows="5" placeholder="e.g., Mediterranean theme this week, big batch prep on Sunday. Lean toward bowls and sheet-pan dinners. Include one breakfast that travels well."
           class="w-full px-3 py-2 border border-stone-300 rounded-md text-sm">${escapeHtml(lastPrompt)}</textarea>
         <div class="flex flex-wrap gap-2 mt-3">
-          ${['Mediterranean','Tex-Mex bowls','Asian-inspired','Sheet-pan & one-pot','Comfort food, lighter']
+          ${['Mediterranean','Tex-Mex bowls','Asian-inspired','Sheet-pan & one-pot','Comfort food, lighter','Under 45 min total']
             .map(t => `<button class="quick-prompt text-xs px-3 py-1 bg-stone-100 hover:bg-stone-200 rounded-full">${t}</button>`).join('')}
         </div>
         ${favCount > 0 ? `<label class="flex items-center gap-2 text-sm mt-3 text-stone-700">
           <input id="include-favs" type="checkbox" ${state.includeFavoritesInGen?'checked':''} class="accent-emerald-600">
           Bias toward my <a href="#favorites" class="underline text-emerald-700">${favCount} favorite${favCount===1?'':'s'}</a>
         </label>` : ''}
-        <div class="mt-4 flex items-center gap-3">
+        <div class="mt-4 flex items-center gap-3 flex-wrap">
           <button id="generate-btn" class="px-5 py-2.5 bg-emerald-700 text-white rounded-md font-medium hover:bg-emerald-800 disabled:opacity-60 flex items-center gap-2">
             <span id="gen-spinner" class="hidden"><span class="spinner"></span></span>
             <span id="gen-label">Generate meals</span>
@@ -273,7 +401,8 @@ function renderGenerate(root) {
           <span id="gen-status" class="text-sm text-stone-600"></span>
         </div>
         ${!state.apiKey ? `<p class="mt-3 text-sm text-amber-700">No API key set. <a href="#setup" class="underline">Add one in Setup</a> first.</p>` : ''}
-        <p class="mt-3 text-xs text-stone-500">Variety memory: avoiding repeats of ${recentCount} recently suggested meal${recentCount===1?'':'s'}.${recentCount ? ` <button id="clear-recent" class="underline hover:text-stone-700">Clear</button>` : ''}</p>
+        ${state.finalPlan ? `<p class="mt-3 text-xs text-stone-500">Generating starts a new week: the current plan is saved to History and its shopping list is cleared.</p>` : ''}
+        <p class="mt-2 text-xs text-stone-500">Variety memory: avoiding repeats of ${recentCount} recently suggested meal${recentCount===1?'':'s'}.${recentCount ? ` <button id="clear-recent" class="underline hover:text-stone-700">Clear</button>` : ''}</p>
       </section>
       ${renderImportCard()}
       <div id="results"></div>
@@ -317,7 +446,7 @@ function renderImportCard() {
     <details>
       <summary class="font-semibold cursor-pointer">➕ Add your own recipe <span class="text-sm font-normal text-stone-500">(paste one you found online)</span></summary>
       <div class="mt-3 space-y-3">
-        <p class="text-sm text-stone-600">Paste the full recipe text — ingredients and steps. Claude structures it, estimates macros, and adds it as an option in the category you choose. It stays available even when you regenerate.</p>
+        <p class="text-sm text-stone-600">Paste the full recipe text — ingredients and steps. Claude structures it, estimates macros and times, and adds it as an option in the category you choose. It stays available even when you regenerate.</p>
         <div class="flex flex-wrap items-center gap-2">
           <label class="text-sm">Category
             <select id="import-cat" class="ml-1 px-2 py-1.5 border border-stone-300 rounded-md text-sm">${cats}</select>
@@ -386,7 +515,7 @@ function setGenerateLoading(loading, label = '') {
   if (sp) sp.classList.toggle('hidden', !loading);
   if (btn) btn.disabled = loading;
   if (lbl) lbl.textContent = loading ? (label || 'Calling Claude…') : 'Generate meals';
-  if (stat) stat.innerHTML = loading ? `<span class="text-stone-500">Typically 20–40s</span>` : '';
+  if (stat) stat.innerHTML = loading ? `<span class="text-stone-500">Typically 20–60s</span>` : '';
 }
 async function onGenerate() {
   const userPrompt = document.getElementById('prompt').value.trim();
@@ -397,8 +526,12 @@ async function onGenerate() {
     const result = await callClaudeForMeals(userPrompt);
     recordRecentMeals(result);
     injectImportedMeals(result);
+    // New week: file the old plan in History, then clear its plan + shopping state.
+    archiveCurrentWeek();
+    state.finalPlan = null;
+    resetWeekState();
     state.lastGeneration = { prompt: userPrompt, timestamp: Date.now(), meals: result };
-    state.picks = { breakfast: [], lunch: [], dinner: [], snack: [], dessert: [] };
+    state.picks = emptyMeals();
     saveState();
     renderResults(result);
   } catch (e) {
@@ -485,6 +618,7 @@ function mealCard(m, category, pickable, isPicked) {
       <span class="pill bg-amber-100 text-amber-800">${macros.carbs||'?'}g C</span>
       <span class="pill bg-yellow-100 text-yellow-800">${macros.fat||'?'}g F</span>
       <span class="pill bg-emerald-100 text-emerald-800">batch of ${m.servings||'?'}</span>
+      ${timePill(m)}
       ${dietPill}
       ${importedPill}
     </div>
@@ -553,7 +687,7 @@ function findMealById(id) {
 function toggleFavorite(meal) {
   const idx = state.favorites.findIndex(f => f.name === meal.name && f.category === meal.category);
   if (idx >= 0) { state.favorites.splice(idx, 1); toast('Removed from favorites'); }
-  else { const clone = JSON.parse(JSON.stringify(meal)); if (!clone.id) clone.id = uid(); state.favorites.push(clone); toast('Saved to favorites ★'); }
+  else { const c = clone(meal); if (!c.id) c.id = uid(); state.favorites.push(c); toast('Saved to favorites ★'); }
   saveState();
 }
 async function onMoreLikeThis(meal, category, btn) {
@@ -563,7 +697,7 @@ async function onMoreLikeThis(meal, category, btn) {
   btn.disabled = true;
   try {
     const newMeals = await callClaudeForMoreLikeThis(meal, category, 2);
-    if (!state.lastGeneration) state.lastGeneration = { prompt: '', timestamp: Date.now(), meals: { breakfast:[],lunch:[],dinner:[],snack:[] } };
+    if (!state.lastGeneration) state.lastGeneration = { prompt: '', timestamp: Date.now(), meals: emptyMeals() };
     if (!state.lastGeneration.meals[category]) state.lastGeneration.meals[category] = [];
     newMeals.forEach(m => { m.id = uid(); m.category = category; });
     recordRecentMeals(newMeals);

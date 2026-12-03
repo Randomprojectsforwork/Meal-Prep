@@ -1,7 +1,7 @@
 /* ============================================================
  * MEAL PREP COORDINATOR — views.js (loaded after app.js)
- * Contains: Claude API, picks, extras, share, review, shopping,
- *           recipes, favorites, pantry, boot
+ * Contains: Claude API calls, picks view, extras editor,
+ *           paste service, share view, incoming-link handling
  * ============================================================ */
 
 /* ----- CLAUDE API ------------------------------------------- */
@@ -18,8 +18,10 @@ async function callClaude(body) {
   });
   if (!res.ok) { const txt = await res.text(); throw new Error(`API ${res.status}: ${txt.slice(0,400)}`); }
   const json = await res.json();
-  return (json.content && json.content[0] && json.content[0].text) || '';
+  // Join every text block (newer models can return more than one content block).
+  return (json.content || []).filter(b => b && b.type === 'text').map(b => b.text).join('');
 }
+const currentModel = () => state.model || DEFAULT_MODEL;
 
 const MEAL_SCHEMA_SPEC = `Each Meal object:
 {
@@ -28,16 +30,18 @@ const MEAL_SCHEMA_SPEC = `Each Meal object:
   "ingredients": [ { "item": "lowercase name", "amount": <number>, "unit": "cup|tbsp|tsp|oz|lb|g|ml|whole|clove|pinch|...", "aisle": "produce|meat|seafood|dairy|eggs|pantry|bakery|frozen|condiments|spices|other", "notes": "optional" } ],
   "instructions": "Numbered steps separated by newlines",
   "prepNotes": "1 sentence bulk-prep tip",
+  "prepMinutes": <int hands-on minutes: chopping, mixing, assembling>,
+  "cookMinutes": <int cooking/baking/simmering minutes>,
+  "totalMinutes": <int start-to-finish minutes, including resting/marinating>,
   "macrosPerServing": { "kcal": <int>, "protein": <int>, "carbs": <int>, "fat": <int> },
   "recipeUrl": null OR "https://real-public-url"
 }
-Rules: amount must be number (0.25, 0.5 — never strings like "1/4"). recipeUrl only when HIGH CONFIDENCE real, otherwise null. All ingredient quantities are TOTAL for the batch.
+Rules: amount must be number (0.25, 0.5 — never strings like "1/4"). recipeUrl only when HIGH CONFIDENCE real, otherwise null. All ingredient quantities are TOTAL for the batch. Times are realistic for a home cook making the full batch.
 diet field: "vegetarian" = no meat/poultry/fish; "meat" = built around meat, poultry, or seafood; "flexitarian" = plant-forward where the meat/fish is a small accent or is easily omitted.`;
 
 async function callClaudeForMeals(userPrompt) {
   const pA = state.profiles.a, pB = state.profiles.b;
   const cats = activeCats();
-  const catNoun = { breakfast:'breakfasts', lunch:'lunches', dinner:'dinners', snack:'snacks', dessert:'desserts' };
   const favsBlock = (state.includeFavoritesInGen && state.favorites.length > 0)
     ? `\n\nUSER'S FAVORITED MEALS (lean toward similar styles):\n${state.favorites.map(f => `- ${f.name} (${f.category}): ${f.description}`).join('\n')}`
     : '';
@@ -81,8 +85,8 @@ GENERAL STYLE: ${state.styleNotes || '(none)'}${favsBlock}${avoidBlock}
 THIS WEEK: ${userPrompt}
 
 Size macros at A's per-meal needs (~25% kcal breakfast, ~30% lunch, ~30% dinner, ~15% snacks); B simply eats fewer servings of the same dish. Return ONLY JSON with the keys: ${cats.join(', ')}.`;
-  const maxTokens = Math.min(60000, 6000 + cats.length * OPTIONS_PER_CATEGORY * 900);
-  const text = await callClaude({ model: state.model || 'claude-sonnet-4-5', max_tokens: maxTokens, temperature: 1, system: sys, messages: [{ role:'user', content: userMsg }] });
+  const maxTokens = Math.min(60000, 6000 + cats.length * OPTIONS_PER_CATEGORY * 950);
+  const text = await callClaude({ model: currentModel(), max_tokens: maxTokens, temperature: 1, system: sys, messages: [{ role:'user', content: userMsg }] });
   const parsed = extractJson(text);
   if (!parsed) throw new Error('Could not parse JSON. First 200 chars: ' + text.slice(0,200));
   cats.forEach(cat => {
@@ -103,7 +107,7 @@ ${JSON.stringify(referenceMeal, null, 2)}
 A: ~${state.profiles.a.kcalTarget} kcal/day. B: ~${state.profiles.b.kcalTarget} kcal/day (B just eats fewer servings).
 
 Return ONLY a JSON array of ${count} Meal objects.`;
-  const text = await callClaude({ model: state.model || 'claude-sonnet-4-5', max_tokens: 8000, temperature: 1, system: sys, messages: [{ role:'user', content: userMsg }] });
+  const text = await callClaude({ model: currentModel(), max_tokens: 8000, temperature: 1, system: sys, messages: [{ role:'user', content: userMsg }] });
   const parsed = extractJson(text);
   if (!parsed) throw new Error('Could not parse JSON. First 200 chars: ' + text.slice(0,200));
   const arr = Array.isArray(parsed) ? parsed : (parsed.meals || []);
@@ -119,12 +123,13 @@ Guidance:
 - Read the pasted recipe and capture its real ingredients, amounts, and steps. Convert fractions to decimals (1/2 -> 0.5).
 - If the recipe states servings/yield, use it; otherwise estimate a sensible batch size.
 - Estimate macrosPerServing from the ingredients if the recipe doesn't give them. Reasonable estimates are fine.
+- Use the recipe's stated prep/cook times if given; otherwise estimate them.
 - Assign each ingredient a grocery "aisle". Set the "diet" field accurately.
 ${isDessert ? '- This is a DESSERT: servings should be the whole make-ahead batch (e.g. 8-12).' : ''}
 - If a source URL appears in the text and looks like a real public recipe page, put it in recipeUrl; otherwise null.
 Return ONLY the JSON object for this ${category}.`;
   const userMsg = `Category: ${category}\n\nPASTED RECIPE:\n${recipeText}\n\nReturn ONLY one Meal JSON object.`;
-  const text = await callClaude({ model: state.model || 'claude-sonnet-4-5', max_tokens: 4000, system: sys, messages: [{ role:'user', content: userMsg }] });
+  const text = await callClaude({ model: currentModel(), max_tokens: 4000, system: sys, messages: [{ role:'user', content: userMsg }] });
   const parsed = extractJson(text);
   if (!parsed) throw new Error('Could not parse recipe. First 200 chars: ' + text.slice(0,200));
   const meal = Array.isArray(parsed) ? parsed[0] : (parsed.name ? parsed : (parsed.meal || null));
@@ -133,6 +138,24 @@ Return ONLY the JSON object for this ${category}.`;
   if (!meal.macrosPerServing) meal.macrosPerServing = {};
   if (!meal.servings) meal.servings = 1;
   return meal;
+}
+
+/** Estimate prep/cook times for meals saved before times existed. Returns [{ id, prepMinutes, cookMinutes, totalMinutes }]. */
+async function callClaudeForTimes(meals) {
+  const sys = `You estimate realistic home-cook times for recipes. Output ONLY a JSON array, no prose.
+Each element: { "id": "<original id>", "prepMinutes": <int hands-on>, "cookMinutes": <int cooking/baking>, "totalMinutes": <int start-to-finish incl. resting/marinating> }.
+Base times on the batch size given (servings) and the instructions. Preserve each id verbatim.`;
+  const compact = meals.map(m => ({
+    id: m.id, name: m.name, servings: m.servings || 1,
+    ingredients: (m.ingredients || []).map(i => `${i.amount} ${i.unit} ${i.item}`),
+    instructions: m.instructions || '',
+  }));
+  const text = await callClaude({ model: currentModel(), max_tokens: 3000, system: sys,
+    messages: [{ role: 'user', content: `Estimate times for:\n\n${JSON.stringify(compact, null, 2)}\n\nReturn ONLY a JSON array.` }] });
+  const parsed = extractJson(text);
+  const arr = Array.isArray(parsed) ? parsed : (parsed?.recipes || parsed?.times || []);
+  if (!Array.isArray(arr) || !arr.length) throw new Error('Could not read time estimates');
+  return arr;
 }
 
 function extractJson(text) {
@@ -155,13 +178,15 @@ For each recipe in the input, scale it to the target servings. Rules:
 - Mention pan size / vessel upgrades when needed for the larger volume.
 - Keep instructions numbered and clear.
 - All ingredient quantities are TOTAL for the scaled batch.
+- Re-estimate prepMinutes / cookMinutes / totalMinutes for the scaled batch (more chopping = more prep).
 - Preserve the original meal id verbatim.
 
 Each output object:
 { "id": "<original id>", "name": "<original name>", "targetServings": <int>,
   "ingredients": [{ "item": "lowercase", "amount": <number>, "unit": "...", "aisle": "produce|meat|seafood|dairy|eggs|bakery|pantry|frozen|condiments|spices|other", "notes": "optional" }],
   "instructions": "1. step\\n2. step",
-  "prepNotes": "1 sentence" }`;
+  "prepNotes": "1 sentence",
+  "prepMinutes": <int>, "cookMinutes": <int>, "totalMinutes": <int> }`;
   const compact = mealsWithTargets.map(({ meal, targetServings }) => ({
     id: meal.id, name: meal.name,
     originalServings: meal.servings || 1,
@@ -169,9 +194,10 @@ Each output object:
     ingredients: meal.ingredients || [],
     instructions: meal.instructions || '',
     prepNotes: meal.prepNotes || '',
+    prepMinutes: meal.prepMinutes ?? null, cookMinutes: meal.cookMinutes ?? null, totalMinutes: meal.totalMinutes ?? null,
   }));
   const userMsg = `Scale each recipe to its targetServings. Input:\n\n${JSON.stringify(compact, null, 2)}\n\nReturn ONLY a JSON array.`;
-  const text = await callClaude({ model: state.model || 'claude-sonnet-4-5', max_tokens: 16000, system: sys, messages: [{ role:'user', content: userMsg }] });
+  const text = await callClaude({ model: currentModel(), max_tokens: 16000, system: sys, messages: [{ role:'user', content: userMsg }] });
   const parsed = extractJson(text);
   if (!parsed) throw new Error('Could not parse scaled recipes. First 200 chars: ' + text.slice(0,200));
   const arr = Array.isArray(parsed) ? parsed : (parsed.recipes || []);
@@ -191,12 +217,13 @@ Merge duplicate items (same ingredient appearing in multiple lines) by convertin
 - "1 lb chicken breast" stays as lb.
 - If conversion is unreliable or items are meaningfully different (e.g., "spinach" vs "baby spinach"), keep them separate.
 - After merging, round amounts UP to practical purchase quantities when relevant (e.g., 4.2 oz spinach → buy 5 oz bag).
+- Keep item names exactly as given when an item is not merged.
 - Preserve the aisle field. Sort within aisle by item name.
 
 Output format: same shape as input.
 [{ "item": "lowercase", "amount": <number>, "unit": "oz|lb|cup|tbsp|tsp|clove|whole|...", "aisle": "..." }, ...]`;
   const userMsg = `Consolidate this shopping list. Input:\n\n${JSON.stringify(items, null, 2)}\n\nReturn ONLY a JSON array of consolidated items.`;
-  const text = await callClaude({ model: state.model || 'claude-sonnet-4-5', max_tokens: 8000, system: sys, messages: [{ role:'user', content: userMsg }] });
+  const text = await callClaude({ model: currentModel(), max_tokens: 8000, system: sys, messages: [{ role:'user', content: userMsg }] });
   const parsed = extractJson(text);
   if (!parsed) throw new Error('Could not parse consolidated list. First 200 chars: ' + text.slice(0,200));
   const arr = Array.isArray(parsed) ? parsed : (parsed.items || []);
@@ -207,7 +234,7 @@ Output format: same shape as input.
 /* ----- PICKS VIEW ------------------------------------------- */
 function renderPicks(root) {
   if (!state.lastGeneration) {
-    root.innerHTML = `<div class="bg-amber-50 border border-amber-200 p-4 rounded-md"><p>No meals generated yet. <a href="#generate" class="underline">Generate some first</a>.</p></div>`;
+    root.innerHTML = `<div class="bg-amber-50 border border-amber-200 p-4 rounded-md"><p>No meals generated yet. <a href="#generate" class="underline">Generate some first</a> or <a href="#history" class="underline">re-use a past week</a>.</p></div>`;
     return;
   }
   const meals = state.lastGeneration.meals;
@@ -311,6 +338,15 @@ async function fetchFromPasteService(id) {
 }
 
 /* ----- SHARE VIEW ------------------------------------------- */
+/** Profiles trimmed for sharing: only what the partner's device needs for servings math.
+ *  Weight, gender, activity, goal and notes stay on this device. */
+function shareProfiles(p) {
+  const pick = x => x ? { name: x.name, kcalTarget: x.kcalTarget, proteinTarget: x.proteinTarget,
+                          carbRangeLow: x.carbRangeLow, carbRangeHigh: x.carbRangeHigh } : x;
+  return { a: pick(p?.a), b: pick(p?.b) };
+}
+const SHARE_PRIVACY_NOTE = 'Uses dpaste.com (180-day expiry). Anyone with the link can view it. It includes meal picks, first names and calorie/protein targets — not weights, notes, or your API key.';
+
 function buildPayload() {
   const meals = state.lastGeneration.meals;
   const cats = activeCats();
@@ -318,8 +354,8 @@ function buildPayload() {
   cats.forEach(cat => {
     picked[cat] = (state.picks[cat] || []).map(id => (meals[cat] || []).find(m => m.id === id)).filter(Boolean);
   });
-  return { v: 2, profiles: state.profiles, prompt: state.lastGeneration.prompt, picks: picked,
-           activeCategories: cats,
+  return { v: 2, profiles: shareProfiles(state.profiles), prompt: state.lastGeneration.prompt, picks: picked,
+           activeCategories: cats, genTs: state.lastGeneration.timestamp,
            weeklyExtrasA: state.weeklyExtrasA, pantryStaples: state.pantryStaples, from: state.profiles.a.name };
 }
 function buildShareLink() {
@@ -341,7 +377,7 @@ function renderShare(root) {
       <div class="text-sm text-stone-600 mb-3">Your picks: ${pickSummary}. Plus ${state.weeklyExtrasA.length} extra item${state.weeklyExtrasA.length===1?'':'s'}.</div>
       <div class="mb-5">
         <label class="block text-sm font-medium text-stone-700 mb-1">Short link (SMS-friendly) ⭐</label>
-        <div class="flex gap-2">
+        <div class="flex gap-2 flex-wrap">
           <button id="make-short" class="px-4 py-2 bg-emerald-700 text-white rounded-md hover:bg-emerald-800 text-sm flex items-center gap-2">
             <span id="short-spinner" class="hidden"><span class="spinner"></span></span>
             <span id="short-label">Generate short link</span>
@@ -349,14 +385,14 @@ function renderShare(root) {
           <span id="short-status" class="text-sm text-stone-600 self-center"></span>
         </div>
         <div id="short-result" class="mt-2"></div>
-        <p class="text-xs text-stone-500 mt-1">Uses dpaste.com (180-day expiry). Data is public to anyone with the link; never includes your API key.</p>
+        <p class="text-xs text-stone-500 mt-1">${SHARE_PRIVACY_NOTE}</p>
       </div>
       <details class="border-t border-stone-200 pt-4">
         <summary class="text-sm font-medium text-stone-700 hover:text-stone-900">Or use the long link / code (offline-friendly)</summary>
         <div class="mt-3 space-y-3">
           <div><label class="block text-sm font-medium text-stone-700 mb-1">Full link (${url.length} chars)</label>
             <div class="flex gap-2">
-              <input id="share-url" readonly value="${escapeHtml(url)}" class="flex-1 px-3 py-2 border border-stone-300 rounded-md font-mono text-xs bg-stone-50">
+              <input id="share-url" readonly value="${escapeHtml(url)}" class="flex-1 min-w-0 px-3 py-2 border border-stone-300 rounded-md font-mono text-xs bg-stone-50">
               <button id="copy-link" class="px-4 py-2 bg-stone-700 text-white rounded-md hover:bg-stone-800 text-sm">Copy</button>
             </div></div>
           <div><label class="block text-sm font-medium text-stone-700 mb-1">Or copy this code (paste in partner's app)</label>
@@ -372,7 +408,7 @@ function renderShare(root) {
       <textarea id="paste-code" placeholder="Paste here..." rows="2" class="w-full px-3 py-2 border border-stone-300 rounded-md font-mono text-xs"></textarea>
       <button id="open-paste" class="mt-2 px-4 py-2 bg-emerald-700 text-white rounded-md text-sm hover:bg-emerald-800">Open</button>
     </section>
-    <div class="pt-4 border-t border-stone-200 flex gap-3">
+    <div class="pt-4 border-t border-stone-200 flex gap-3 flex-wrap">
       <a href="#picks" class="px-5 py-2.5 bg-white border border-stone-300 rounded-md hover:bg-stone-100">← Back</a>
       <button id="self-review" class="px-5 py-2.5 bg-stone-800 text-white rounded-md hover:bg-stone-900">Or finalize myself →</button>
     </div>
@@ -394,7 +430,7 @@ function renderShare(root) {
       const shortUrl = location.origin + location.pathname + '#review?u=' + id;
       result.innerHTML = `<label class="block text-sm font-medium text-stone-700 mb-1">Your short link:</label>
         <div class="flex gap-2">
-          <input id="short-url" readonly value="${escapeHtml(shortUrl)}" class="flex-1 px-3 py-2 border border-stone-300 rounded-md font-mono text-xs bg-emerald-50">
+          <input id="short-url" readonly value="${escapeHtml(shortUrl)}" class="flex-1 min-w-0 px-3 py-2 border border-stone-300 rounded-md font-mono text-xs bg-emerald-50">
           <button id="copy-short" class="px-4 py-2 bg-emerald-700 text-white rounded-md text-sm hover:bg-emerald-800">Copy</button>
         </div><p class="text-xs text-stone-500 mt-1">Length: ${shortUrl.length} chars. Safe for SMS.</p>`;
       document.getElementById('copy-short').onclick = () => copyToClipboard(shortUrl);
@@ -404,7 +440,7 @@ function renderShare(root) {
 }
 async function handleIncomingShare(raw) {
   const s = raw.trim();
-  if (s.indexOf('#shopping') >= 0) return handleIncomingShopping(s);
+  if (s.indexOf('#shopping') >= 0 || s.indexOf('#recipes') >= 0) return handleIncomingShopping(s);
   let stage = '', val = '';
   const ri = s.indexOf('#review');
   if (ri >= 0) {
@@ -432,8 +468,9 @@ async function handleIncomingShare(raw) {
 }
 async function handleIncomingShopping(raw) {
   let s = raw.trim();
-  const si = s.indexOf('#shopping'); const ri = s.indexOf('#review');
+  const si = Math.max(s.indexOf('#shopping'), s.indexOf('#recipes')); const ri = s.indexOf('#review');
   if (si >= 0) {
+    const route = s.indexOf('#recipes') >= 0 ? 'recipes' : 'shopping';
     const qi = s.indexOf('?', si); if (qi < 0) { toast('Link missing params'); return; }
     let target = null;
     s.slice(qi+1).split('&').forEach(pair => {
@@ -441,7 +478,7 @@ async function handleIncomingShopping(raw) {
       if (k === 'd') target = { kind:'d', val:v }; else if (k === 'p') target = { kind:'p', val:v };
     });
     if (!target) { toast('Link missing d/p param'); return; }
-    if (target.kind === 'p') go('shopping', { p: target.val }); else go('shopping', { d: target.val });
+    if (target.kind === 'p') go(route, { p: target.val }); else go(route, { d: target.val });
   } else if (ri >= 0) handleIncomingShare(raw);
   else if (/^[A-Za-z0-9]{3,40}$/.test(s)) go('shopping', { p: s });
   else go('shopping', { d: s });
